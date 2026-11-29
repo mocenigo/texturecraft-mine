@@ -9,6 +9,14 @@ fn main() {
     use objc2_foundation::NSString;
     use texturecraft_ui_egui::TextureCraftApp;
 
+    // nextest lists the tests first (`--list --format terse`, then with `--ignored`).
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--list") {
+        if !args.iter().any(|a| a == "--ignored") {
+            println!("menu_bar_in_appkit: test");
+        }
+        return;
+    }
     let mtm = MainThreadMarker::new().expect("harness = false runs on the main thread");
     let nsapp = NSApplication::sharedApplication(mtm);
     nsapp.finishLaunching();
