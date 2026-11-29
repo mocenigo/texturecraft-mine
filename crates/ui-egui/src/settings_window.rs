@@ -161,8 +161,6 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
             if opening {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
             }
-            #[cfg(target_os = "macos")]
-            crate::mac_toolbar::unify(title);
             if ui.input(|input| input.viewport().close_requested()) {
                 open = false;
             }
