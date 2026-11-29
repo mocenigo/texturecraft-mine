@@ -88,8 +88,6 @@ mod library_theme;
 mod line_snap;
 mod list_action;
 pub mod log_panel;
-#[cfg(target_os = "macos")]
-mod mac_toolbar;
 #[cfg(not(target_arch = "wasm32"))]
 mod manual_save;
 mod mask_fill_panel;
