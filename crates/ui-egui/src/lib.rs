@@ -1435,6 +1435,9 @@ impl eframe::App for TextureCraftApp {
         }
         self.profiler.logic_ms = (now_ms() - logic_start_ms) as f32;
 
+        #[cfg(target_os = "macos")]
+        native_menu::run(self, ctx);
+
         // Last, so it sees every close request this frame's work made
         #[cfg(not(target_arch = "wasm32"))]
         self.resume_close_after_stroke(ctx);
@@ -1445,8 +1448,6 @@ impl eframe::App for TextureCraftApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let ui_start_ms = now_ms();
-        #[cfg(target_os = "macos")]
-        native_menu::run(self, &ctx);
 
         // Baking and rendering need a project (a saved layout may start in one of them)
         if !self.session.project_open {

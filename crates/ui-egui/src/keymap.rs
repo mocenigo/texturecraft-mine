@@ -261,6 +261,12 @@ impl Bindings {
         }
     }
 
+    /// The command that holds `chord` whatever has focus.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn holder(&self, chord: &Chord) -> Option<CommandRef> {
+        self.map.holder(chord)
+    }
+
     /// The ids of the commands this frame's key presses run, in press order. The presses are
     /// removed from the input.
     pub(crate) fn dispatch(&mut self, input: &mut egui::InputState) -> Vec<String> {

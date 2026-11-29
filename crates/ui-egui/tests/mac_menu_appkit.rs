@@ -25,6 +25,9 @@ fn main() {
     let mut harness =
         Harness::builder().with_context_setup(texturecraft_ui_egui::framework::install_headless).build_eframe(|cc| TextureCraftApp::new(cc, session));
     harness.state_mut().ui.recent = vec!["/tmp/a.tcraft".into()];
+    // English titles on any system language: `install` reads the thread's language.
+    harness.state_mut().ui.prefs.language = "en".into();
+    texturecraft_ui_egui::i18n::set_language("en");
     let ctx = harness.ctx.clone();
     let menu = texturecraft_ui_egui::native_menu::install(&ctx, harness.state());
     assert!(menu.is_some(), "AppKit took the menu bar");
