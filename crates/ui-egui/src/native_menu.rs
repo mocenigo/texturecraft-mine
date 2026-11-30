@@ -1,9 +1,9 @@
 //! The macOS menu bar: the catalog's menus as AppKit menus (craft-menu), in place of the egui
-//! menus in the title strip. Installed once, run before the UI each frame and synced after it.
+//! menus in the title strip. Installed once, run in `logic` each frame and synced after the UI.
 //! A key equivalent comes back as the key press it was, so the app's shortcuts run it; a click
 //! runs the item's command as the egui menu would.
 
-use craft_menu::{CommandRef, Gate, ItemKind, ItemRole, LayoutOptions, MenuBar, MenuRole, NativeMenu, Row, from_items, mac, mac_layout};
+use craft_menu::{Chord, CommandRef, Gate, ItemKind, ItemRole, Layout, LayoutOptions, MenuBar, MenuRole, NativeMenu, Row, from_items, mac, mac_layout};
 
 use crate::TextureCraftApp;
 use crate::i18n::tr;
@@ -14,16 +14,18 @@ const RECENT: &str = "ui.recent.open";
 
 /// Install the native menu bar; `None` when AppKit refuses it.
 pub fn install(ctx: &egui::Context, app: &TextureCraftApp) -> Option<NativeMenu> {
-    mac::install(ctx, &mac_layout(&bar(app), &options()).bar)
+    mac::install(ctx, &layout(app, &bar(app)).bar)
 }
 
-/// The app's name and its translation of the labels the Mac layout writes itself.
-fn options() -> LayoutOptions<'static> {
-    LayoutOptions::new(crate::os_window::name()).label(&|s| tr(s).to_string())
+/// The Mac layout of `bar`, with the app's name, its translation of the labels the layout writes
+/// itself, and the keymap's holder of a chord (a system item such as Minimize gives way to it).
+fn layout(app: &TextureCraftApp, bar: &MenuBar) -> Layout {
+    let keys = |chord: &Chord| app.bindings.holder(chord);
+    mac_layout(bar, &LayoutOptions::new(crate::os_window::name()).label(&|s| tr(s).to_string()).keys(&keys))
 }
 
-/// Before the UI: grey the menus while a modal window, a file dialog or shortcut recording holds
-/// the input, and run the items clicked since the last frame.
+/// In `logic`, so a click runs while the window is hidden too (eframe skips `ui` then): grey the
+/// menus while a modal window, a file dialog or shortcut recording holds the input, and run the items clicked since the last frame.
 pub(crate) fn run(app: &mut TextureCraftApp, ctx: &egui::Context) {
     let modal = crate::docking::input_blocked(app, ctx) || app.file_dialogs.pending() > 0;
     let gate = Gate::default().modal(modal).recording_shortcut(crate::keymap::capturing(ctx)).text_editing(ctx.egui_wants_keyboard_input());
@@ -42,7 +44,7 @@ pub(crate) fn run(app: &mut TextureCraftApp, ctx: &egui::Context) {
 pub(crate) fn sync(app: &mut TextureCraftApp) {
     let Some(mut menu) = app.native_menu.take() else { return };
     let bar = bar(app);
-    for c in menu.sync_with(&bar, || mac_layout(&bar, &options())) {
+    for c in menu.sync_with(&(&bar, &app.ui.keymap), || layout(app, &bar)) {
         log::info!("menu: {} is {} on macOS and {} in TextureCraft, which keeps it", c.shortcut.portable(), c.system, c.command.id);
     }
     app.native_menu = Some(menu);
@@ -88,4 +90,23 @@ pub(crate) fn bar(app: &TextureCraftApp) -> MenuBar {
         bar.tag_item(&CommandRef::new(id), role);
     }
     bar
+}
+
+#[cfg(test)]
+mod tests {
+    use egui_kittest::Harness;
+
+    use crate::TextureCraftApp;
+
+    #[test]
+    fn minimize_gives_cmd_m_to_a_user_binding_outside_the_menus() {
+        let mut h = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|cc| TextureCraftApp::new(cc, texturecraft_engine::sample_session(128, 32).unwrap()));
+        h.state_mut().ui.keymap.insert("ui.wireframe".into(), "Ctrl+M".into());
+        h.run_steps(1);
+        let app = h.state();
+        let clashes = super::layout(app, &super::bar(app)).clashes;
+        assert!(clashes.iter().any(|c| c.system == "Minimize" && c.command.id == "ui.wireframe"), "{clashes:?}");
+    }
 }
