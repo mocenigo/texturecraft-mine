@@ -149,7 +149,11 @@ pub fn show(app: &mut TextureCraftApp, ui: &mut Ui) {
                 // With the menus in the system menu bar, the strip names the app after its icon.
                 #[cfg(target_os = "macos")]
                 if app.native_menu.is_some() {
-                    ui.label(egui::RichText::new(crate::os_window::name()).strong());
+                    // Centred on the row as the icon is: the bar's layout leaves a label at its top.
+                    let text = egui::WidgetText::from(egui::RichText::new(crate::os_window::name()).strong());
+                    let galley = text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
+                    let at = pos2(ui.cursor().min.x, ui.max_rect().center().y - galley.size().y / 2.0);
+                    ui.put(Rect::from_min_size(at, galley.size()), egui::Label::new(galley));
                 }
                 crate::menus::menu_bar(app, ui);
             })
