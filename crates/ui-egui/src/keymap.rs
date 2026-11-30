@@ -688,7 +688,10 @@ pub fn window(app: &mut TextureCraftApp, ctx: &egui::Context) {
                 for (i, b) in bindings().iter().enumerate() {
                     for row in unavailable_before(b.id) {
                         let key = shown(ctx, row.default.unwrap_or(""));
-                        if !needle.is_empty() && ![row.label, row.group, tr(row.label), tr(row.group), &key].iter().any(|t| t.to_lowercase().contains(&needle))
+                        if !needle.is_empty()
+                            && ![row.label, row.group, tr(row.label), tr(row.group), row.default.unwrap_or(""), &key]
+                                .iter()
+                                .any(|t| t.to_lowercase().contains(&needle))
                         {
                             continue;
                         }
