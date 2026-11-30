@@ -157,6 +157,7 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     };
     if let Some(viewport) = native {
         let title = tr("Settings");
+        let mut escape = false;
         ctx.show_viewport_immediate(viewport, crate::os_window::builder().with_title(title).with_inner_size(size), |ui, _| {
             if opening {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -164,9 +165,14 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
             if ui.input(|input| input.viewport().close_requested()) {
                 open = false;
             }
+            // Esc is Cancel, unless an open popup or a shortcut being recorded takes it first
+            let escape_is_free = !egui::Popup::is_any_open(ui.ctx()) && !crate::keymap::capturing(ui.ctx());
             let frame = egui::Frame::central_panel(ui.style()).fill(ui.visuals().window_fill);
             egui::CentralPanel::default().frame(frame).show(ui, &mut content);
+            escape = escape_is_free
+                && (crate::framework::take_window_cancel(ui.ctx()) || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)));
         });
+        cancel |= escape;
     } else {
         crate::windows::window("settings", tr("Settings"), &mut open).default_size(size).show(ctx, content);
     }
@@ -882,12 +888,18 @@ mod mac_tests {
             .build_eframe(|cc| TextureCraftApp::new(cc, texturecraft_engine::sample_session(128, 32).unwrap()));
         h.state_mut().ui.prefs.language = "en".into();
 
-        // Runs the window's pass inside the root's, as eframe does; `close` presses its close button
+        // Runs the window's pass inside the root's, as eframe does; `close` presses its close button, `esc` Escape
         let close = Rc::new(Cell::new(false));
         let pressed = Rc::clone(&close);
+        let esc = Rc::new(Cell::new(false));
+        let esc_pressed = Rc::clone(&esc);
         egui::Context::set_immediate_viewport_renderer(move |context, viewport| {
             let events = if pressed.take() { vec![egui::ViewportEvent::Close] } else { Vec::new() };
             let mut input = egui::RawInput { viewport_id: viewport.ids.this, ..Default::default() };
+            if esc_pressed.take() {
+                let key = egui::Key::Escape;
+                input.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            }
             input.viewports.insert(viewport.ids.this, egui::ViewportInfo { parent: Some(viewport.ids.parent), events, ..Default::default() });
             let mut output = context.run_ui(input, viewport.viewport_ui_cb);
             output.textures_delta.clear();
@@ -907,5 +919,13 @@ mod mac_tests {
         assert!(!h.state().ui.windows.settings, "the close button closes Settings");
         assert_eq!(h.state().ui.prefs.autosave_minutes, before, "and drops the changes, as Cancel does");
         assert!(!crate::docking::input_blocked(h.state(), &h.ctx));
+
+        crate::menus::invoke(h.state_mut(), &ctx, "ui.settings");
+        h.run_steps(3);
+        h.state_mut().ui.windows.settings_draft.as_mut().unwrap().prefs.autosave_minutes += 1;
+        esc.set(true);
+        h.run_steps(3);
+        assert!(!h.state().ui.windows.settings, "Esc closes Settings");
+        assert_eq!(h.state().ui.prefs.autosave_minutes, before, "and drops the changes, as Cancel does");
     }
 }
