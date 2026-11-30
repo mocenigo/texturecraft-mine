@@ -20,7 +20,9 @@ pub fn install(ctx: &egui::Context, app: &TextureCraftApp) -> Option<NativeMenu>
 /// The Mac layout of `bar`, with the app's name, its translation of the labels the layout writes
 /// itself, and the keymap's holder of a chord (a system item such as Minimize gives way to it).
 fn layout(app: &TextureCraftApp, bar: &MenuBar) -> Layout {
-    let keys = |chord: &Chord| app.bindings.holder(chord);
+    // From `ui.keymap`, the sync key, not `app.bindings`: Settings changes the keymap during `ui`, after `logic` synced them
+    let map = crate::keymap::resolved(&app.ui.keymap, craft_keymap::Platform::current());
+    let keys = |chord: &Chord| map.holder(chord);
     mac_layout(bar, &LayoutOptions::new(crate::os_window::name()).label(&|s| tr(s).to_string()).keys(&keys))
 }
 
@@ -103,8 +105,8 @@ mod tests {
         let mut h = Harness::builder()
             .with_context_setup(crate::framework::install_headless)
             .build_eframe(|cc| TextureCraftApp::new(cc, texturecraft_engine::sample_session(128, 32).unwrap()));
+        // As Settings' OK does in `ui`: no `logic` pass follows before the menu syncs
         h.state_mut().ui.keymap.insert("ui.wireframe".into(), "Ctrl+M".into());
-        h.run_steps(1);
         let app = h.state();
         let clashes = super::layout(app, &super::bar(app)).clashes;
         assert!(clashes.iter().any(|c| c.system == "Minimize" && c.command.id == "ui.wireframe"), "{clashes:?}");
