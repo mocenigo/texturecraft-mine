@@ -74,6 +74,19 @@ pub struct Stamp {
     pub source: Option<StampSource>,
 }
 
+impl Stamp {
+    /// Conservative radius multiplier covering the corners of a rotated square dab.
+    pub const PLANAR_RADIUS_SCALE: f32 = 1.42;
+
+    /// World-space half-extents of the volume tested by the stamp rasterizers.
+    pub fn world_extent(&self) -> Vec3 {
+        // Project the tangent-plane disk of radius sqrt(2) and the normal slab onto each world axis
+        let squared = self.tangent * self.tangent + self.bitangent * self.bitangent;
+        let planar = Vec3::new(squared.x.sqrt(), squared.y.sqrt(), squared.z.sqrt());
+        (planar * Self::PLANAR_RADIUS_SCALE + self.normal.abs() * self.depth) * self.radius
+    }
+}
+
 /// An in-progress stroke.
 #[derive(Clone, Debug)]
 pub struct Stroke {
@@ -118,9 +131,6 @@ impl Stroke {
         }
         let mut out = Vec::new();
         self.feed(ctx, p, pressure, 0, &mut out);
-        if self.settings.particles.enabled {
-            out = out.iter().flat_map(|s| crate::particles::emit(ctx, &self.settings.particles, s)).collect();
-        }
         let mut all = Vec::with_capacity(out.len() * 2);
         for s in out {
             all.push(s);
