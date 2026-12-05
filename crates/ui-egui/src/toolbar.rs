@@ -1,5 +1,6 @@
 //! Context controls, view and mode buttons, tool shelf, icon rail and status bar
 
+use craft_ui::runtime::windows::{WindowAction, WindowHost};
 use egui::{RichText, vec2};
 use egui_phosphor::regular as ic;
 use serde_json::json;
@@ -582,8 +583,9 @@ fn move_window_from(ui: &egui::Ui, rect: egui::Rect) {
     let drag = ui.interact(rect, ui.scope_id().with("move_window"), egui::Sense::DRAG);
     // A surface of the window, not a button.
     drag.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Window, true, tr("Status bar")));
+
     if drag.drag_started_by(egui::PointerButton::Primary) {
-        ui.ctx().send_viewport_cmd_to(ui.ctx().viewport_id(), egui::ViewportCommand::StartDrag);
+        WindowHost::of(ui.ctx()).act(ui.ctx().viewport_id(), WindowAction::StartMove);
     }
 }
 
@@ -680,7 +682,7 @@ mod tests {
 
     #[test]
     fn a_click_on_a_bar_button_stays_with_the_button() {
-        let mut harness = Harness::new_ui_state(
+        let mut harness = Harness::builder().with_context_setup(crate::framework::install_headless).build_ui_state(
             |ui, clicked: &mut bool| {
                 super::move_window_from(ui, ui.max_rect());
                 *clicked |= ui.button("Cancel").clicked();
@@ -691,6 +693,7 @@ mod tests {
         let button = harness.get_by_label("Cancel").rect();
 
         harness.get_by_label("Cancel").click();
+
         harness.step();
         assert!(!moved(&harness), "a click on the button does not move the window");
         harness.run();
