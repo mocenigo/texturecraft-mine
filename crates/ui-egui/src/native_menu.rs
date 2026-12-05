@@ -40,6 +40,24 @@ pub(crate) fn run(app: &mut TextureCraftApp, ctx: &egui::Context) {
             _ => crate::menus::invoke(app, ctx, &command.id),
         }
     }
+    // A key equivalent reaches the app as a key press, which the UI runs. A minimized window runs
+    // `logic` alone, so run Quit here from the press AppKit delivered instead of waiting for restore.
+    let platform = craft_keymap::egui::platform(ctx);
+    if ctx.input(|input| input.viewport().minimized == Some(true))
+        && let Some(quit) = crate::keymap::shortcut_of(&app.ui.keymap, "ui.quit").and_then(crate::keymap::parse)
+        && ctx.input_mut(|input| {
+            let mut pressed = false;
+            input.events.retain(|event| {
+                let hit = matches!(event, egui::Event::Key { key, pressed: true, modifiers, .. }
+                    if craft_keymap::egui::matches(&quit, *key, modifiers, platform));
+                pressed |= hit;
+                !hit
+            });
+            pressed
+        })
+    {
+        crate::menus::invoke(app, ctx, "ui.quit");
+    }
 }
 
 /// After the UI: bring the AppKit menus up to date. The key is the state each item shows and the
@@ -47,7 +65,7 @@ pub(crate) fn run(app: &mut TextureCraftApp, ctx: &egui::Context) {
 pub(crate) fn sync(app: &mut TextureCraftApp) {
     let Some(mut menu) = app.native_menu.take() else { return };
     let states = states(app);
-    let key = (&states, &app.ui.keymap, &app.ui.recent, app.session.project_open, app.session.tool.tool.label());
+    let key = (&states, &app.ui.keymap, &app.ui.recent, &app.ui.prefs.language, app.session.project_open, app.session.tool.tool.label());
     for c in menu.sync_with(&key, || layout(app, &bar(app))) {
         log::info!("menu: {} is {} on macOS and {} in TextureCraft, which keeps it", c.shortcut.portable(), c.system, c.command.id);
     }
@@ -80,10 +98,21 @@ pub(crate) fn bar(app: &TextureCraftApp) -> MenuBar {
             continue;
         }
         let in_reach = item.sub != Some("More Save Options") || app.session.project_open;
-        let mut row = Row::new(&path, CommandRef::new(item.id), item_label(app, item))
+        let mut label = item_label(app, item).to_string();
+        let mut shortcut = None;
+        if let Some(chord) = crate::keymap::shortcut_of(&app.ui.keymap, item.id).and_then(crate::keymap::parse) {
+            // AppKit shows only chords with Command or Control; a tool key (F8, B, Tab) keeps its
+            // hint in the label, as the in-window menu showed it beside the item.
+            if chord.has_command() {
+                shortcut = Some(chord);
+            } else {
+                label = format!("{label}  {}", chord.display(craft_keymap::Platform::current()));
+            }
+        }
+        let mut row = Row::new(&path, CommandRef::new(item.id), label)
             .enabled(in_reach && enabled(app, item.id))
             .kind(checked(app, item.id).map_or(ItemKind::Plain, ItemKind::Check));
-        if let Some(chord) = crate::keymap::shortcut_of(&app.ui.keymap, item.id).and_then(crate::keymap::parse) {
+        if let Some(chord) = shortcut {
             row = row.shortcut(chord);
         }
         rows.push(row);
