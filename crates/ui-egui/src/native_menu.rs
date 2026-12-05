@@ -42,14 +42,22 @@ pub(crate) fn run(app: &mut TextureCraftApp, ctx: &egui::Context) {
     }
 }
 
-/// After the UI: bring the AppKit menus up to date; the bar as it is now is the key, so they are never stale.
+/// After the UI: bring the AppKit menus up to date. The key is the state each item shows and the
+/// things its labels read, so the bar is built (and laid out) only when one of them moves.
 pub(crate) fn sync(app: &mut TextureCraftApp) {
     let Some(mut menu) = app.native_menu.take() else { return };
-    let bar = bar(app);
-    for c in menu.sync_with(&(&bar, &app.ui.keymap), || layout(app, &bar)) {
+    let states = states(app);
+    let key = (&states, &app.ui.keymap, &app.ui.recent, app.session.project_open, app.session.tool.tool.label());
+    for c in menu.sync_with(&key, || layout(app, &bar(app))) {
         log::info!("menu: {} is {} on macOS and {} in TextureCraft, which keeps it", c.shortcut.portable(), c.system, c.command.id);
     }
     app.native_menu = Some(menu);
+}
+
+/// What each catalog item shows: whether it is enabled and its check mark. Cheap to read, and equal
+/// from one pass to the next while the menus would be the same.
+fn states(app: &TextureCraftApp) -> Vec<(bool, Option<bool>)> {
+    CATALOG.iter().filter(|item| item.label != "-").map(|item| (enabled(app, item.id), checked(app, item.id))).collect()
 }
 
 /// The catalog's menus as they are now: labels, shortcuts, enabled and checked, and the recent projects.
@@ -99,6 +107,20 @@ mod tests {
     use egui_kittest::Harness;
 
     use crate::TextureCraftApp;
+
+    #[test]
+    fn a_pass_that_changes_nothing_keeps_the_menu_key() {
+        let mut h = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|cc| TextureCraftApp::new(cc, texturecraft_engine::sample_session(128, 32).unwrap()));
+        h.run();
+        let before = super::states(h.state());
+        h.run();
+        assert_eq!(before, super::states(h.state()), "a pass that changed nothing leaves the menus as they are");
+        let checkable = h.state().ui.hide_ui;
+        h.state_mut().ui.hide_ui = !checkable;
+        assert_ne!(before, super::states(h.state()), "a check mark that moved moves the key");
+    }
 
     #[test]
     fn minimize_gives_cmd_m_to_a_user_binding_outside_the_menus() {
