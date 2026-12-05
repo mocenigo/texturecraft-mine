@@ -393,26 +393,39 @@ pub const MODIFIER_SHORTCUTS: [(&str, &str); 2] = [("Ignore stencil mask", "N"),
 
 /// The shortcut text of `text` for the system the app runs on.
 pub fn shown(ctx: &egui::Context, text: &str) -> String {
-    display(text, craft_keymap::egui::platform(ctx))
+    display(text, craft_keymap::egui::platform(ctx), symbols_show(ctx))
+}
+
+/// Whether the UI fonts have the macOS modifier glyphs: `⌃ ⌥ ⇧ ⌘`. A build without craft-fonts
+/// can lack some of them, and a missing glyph draws as a box; the rows then write the names.
+fn symbols_show(ctx: &egui::Context) -> bool {
+    let font_id = egui::TextStyle::Body.resolve(&ctx.global_style());
+    ctx.fonts_mut(|fonts| fonts.has_glyphs(&font_id, "⌃⌥⇧⌘"))
 }
 
 /// `text` as `platform` writes it: `⇧⌘E` on macOS, the notation elsewhere; `>` and `<` are the
-/// shifted Period and Comma keys, as in the reference.
-fn display(text: &str, platform: Platform) -> String {
+/// shifted Period and Comma keys, as in the reference. Where `symbols` is false, a macOS chord
+/// writes its modifiers by name (`Ctrl+Option+K`).
+fn display(text: &str, platform: Platform, symbols: bool) -> String {
     match text {
         "Shift+Period" => ">".into(),
         "Shift+Comma" => "<".into(),
-        _ if platform.is_mac() => parse(text).map_or_else(|| text.into(), |chord| chord.display(platform)),
+        _ if platform.is_mac() && symbols => parse(text).map_or_else(|| text.into(), |chord| chord.display(platform)),
+        _ if platform.is_mac() => parse(text).map_or_else(|| text.into(), |chord| chord.spoken(platform)),
         _ => text.into(),
     }
 }
 
 /// A mouse gesture of [`MOUSE_SHORTCUTS`] as `platform` writes it: `⌃⌥ Left` on macOS, where its
-/// "Ctrl" is the Control key.
-fn gesture(text: &str, platform: Platform) -> String {
+/// "Ctrl" is the Control key. Where `symbols` is false, the names stay (`Ctrl+Alt Left`).
+fn gesture(text: &str, platform: Platform, symbols: bool) -> String {
     let Some((mods, button)) = text.rsplit_once('+').filter(|_| platform.is_mac()) else {
         return text.into();
     };
+    if !symbols {
+        return format!("{mods} {button}");
+    }
+
     let symbols: String = mods
         .split('+')
         .map(|m| match m {
@@ -518,7 +531,7 @@ pub(crate) fn actions_page(ui: &mut egui::Ui, keymap: &mut Keymap, recorder: &Bi
     ui.label(caption(tr("Mouse shortcuts")));
     ui.add_space(4.0);
     for (action, binding) in MOUSE_SHORTCUTS {
-        locked_row(ui, action, gesture(binding, craft_keymap::egui::platform(&ctx)));
+        locked_row(ui, action, gesture(binding, craft_keymap::egui::platform(&ctx), symbols_show(&ctx)));
     }
 
     ui.add_space(10.0);
@@ -935,14 +948,17 @@ mod tests {
 
     #[test]
     fn macos_shows_command_and_records_the_control_key_apart() {
-        assert_eq!(display("Ctrl+O", Platform::Mac), "⌘O");
-        assert_eq!(display("Ctrl+Shift+S", Platform::Mac), "⇧⌘S");
-        assert_eq!(display("Control+Alt+K", Platform::Mac), "⌃⌥K");
-        assert_eq!(display("Ctrl+O", Platform::Windows), "Ctrl+O");
-        assert_eq!(display("Shift+Period", Platform::Mac), ">");
-        assert_eq!(gesture("Ctrl+Alt+Left", Platform::Mac), "⌃⌥ Left");
-        assert_eq!(gesture("Ctrl+Alt+Left", Platform::Windows), "Ctrl+Alt+Left");
-        assert_eq!(gesture("Right", Platform::Mac), "Right");
+        assert_eq!(display("Ctrl+O", Platform::Mac, true), "⌘O");
+        assert_eq!(display("Ctrl+Shift+S", Platform::Mac, true), "⇧⌘S");
+        assert_eq!(display("Control+Alt+K", Platform::Mac, true), "⌃⌥K");
+        assert_eq!(display("Ctrl+O", Platform::Mac, false), "Cmd+O");
+        assert_eq!(display("Control+Alt+K", Platform::Mac, false), "Ctrl+Option+K");
+        assert_eq!(display("Ctrl+O", Platform::Windows, true), "Ctrl+O");
+        assert_eq!(display("Shift+Period", Platform::Mac, true), ">");
+        assert_eq!(gesture("Ctrl+Alt+Left", Platform::Mac, true), "⌃⌥ Left");
+        assert_eq!(gesture("Ctrl+Alt+Left", Platform::Mac, false), "Ctrl+Alt Left");
+        assert_eq!(gesture("Ctrl+Alt+Left", Platform::Windows, true), "Ctrl+Alt+Left");
+        assert_eq!(gesture("Right", Platform::Mac, true), "Right");
 
         // egui's modifiers for each press on macOS, and the notation recorded
         let cmd = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
