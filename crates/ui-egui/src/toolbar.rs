@@ -1,5 +1,6 @@
 //! Context controls, view and mode buttons, tool shelf, icon rail and status bar
 
+use craft_ui::runtime::windows::{WindowAction, WindowHost};
 use egui::{RichText, vec2};
 use egui_phosphor::regular as ic;
 use serde_json::json;
@@ -579,8 +580,28 @@ fn move_window_from(ui: &egui::Ui, rect: egui::Rect) {
     let drag = ui.interact(rect, ui.scope_id().with("move_window"), egui::Sense::DRAG);
     // A surface of the window, not a button.
     drag.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Window, true, tr("Status bar")));
-    if drag.drag_started_by(egui::PointerButton::Primary) {
-        ui.ctx().send_viewport_cmd_to(ui.ctx().viewport_id(), egui::ViewportCommand::StartDrag);
+
+    // egui hands a drag that starts on a click-only control (a button) to the drag surface under it: a press on a
+    // smaller widget that senses clicks or drags stays with that widget.
+    // Classified once, on the primary press, at the press's own position: egui starts the drag from there, and a
+    // later secondary press or a pointer that has moved on must not change the answer.
+    if drag.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+        let at = ui.input(|i| i.pointer.press_origin());
+        let on_control = at.is_some_and(|at| {
+            ui.ctx().viewport(|v| {
+                v.prev_pass.widgets.get_layer(ui.layer_id()).any(|w| {
+                    w.id != drag.id
+                        && (w.sense.senses_click() || w.sense.senses_drag())
+                        && w.interact_rect.width() < drag.rect.width() * 0.9
+                        && w.interact_rect.contains(at)
+                })
+            })
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(drag.id, on_control));
+    }
+    let on_control = ui.ctx().data(|d| d.get_temp::<bool>(drag.id)).unwrap_or(false);
+    if drag.drag_started_by(egui::PointerButton::Primary) && !on_control {
+        WindowHost::of(ui.ctx()).act(ui.ctx().viewport_id(), WindowAction::StartMove);
     }
 }
 
@@ -693,7 +714,7 @@ mod tests {
 
     #[test]
     fn a_click_on_a_bar_button_stays_with_the_button() {
-        let mut harness = Harness::new_ui_state(
+        let mut harness = Harness::builder().with_context_setup(crate::framework::install_headless).build_ui_state(
             |ui, clicked: &mut bool| {
                 super::move_window_from(ui, ui.max_rect());
                 *clicked |= ui.button("Cancel").clicked();
@@ -703,9 +724,18 @@ mod tests {
         harness.run();
         let button = harness.get_by_label("Cancel").rect();
 
-        harness.get_by_label("Cancel").click();
-        harness.step();
-        assert!(!moved(&harness), "a click on the button does not move the window");
+        let at = button.center();
+        let mut sent = false;
+        for event in [
+            Event::PointerMoved(at),
+            Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+            Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ] {
+            harness.event(event);
+            harness.step();
+            sent |= moved(&harness);
+        }
+        assert!(!sent, "a click on the button does not move the window");
         harness.run();
         assert!(*harness.state(), "the button keeps its click");
         assert!(drag_moves_window(&mut harness, pos2(button.center().x, button.bottom() + 40.0)), "a drag beside it moves the window");
