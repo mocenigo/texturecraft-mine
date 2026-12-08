@@ -22,12 +22,18 @@ use std::sync::Arc;
 
 use rayon::prelude::*;
 use texturecraft_compose::{Composite, ImageRes};
-use texturecraft_core::Channel;
 use texturecraft_core::project::{DisplaySettings, EnvAlignment, LEGACY_DIELECTRIC_F0_SCALE, ToneMapping};
+use texturecraft_core::{Channel, HeightToNormalMethod};
 use texturecraft_geom::glam::{Vec2, Vec3};
 use texturecraft_geom::{Bvh, Mesh, OrbitCamera};
 
+mod denoise_guide;
+use denoise_guide::DenoiseGuide;
+
 use crate::ibl::EnvImage;
+
+/// A unit height over this share of a side tilts the normal 45°, as in export
+const HEIGHT_SPAN: f32 = 16.0;
 
 /// One texture set's composited channels.
 #[derive(Clone)]
@@ -35,7 +41,19 @@ pub struct TraceSet {
     /// Mesh material the set covers.
     pub material: usize,
     pub composite: Composite,
+    /// Height displacement and, with `height_in_normal`, height-to-normal strength
     pub height_strength: f32,
+    /// How much more the height slope tilts down the texture than across it ([`texturecraft_core::TextureSet::atlas_height_y_factor`])
+    pub height_y_factor: f32,
+    pub height_in_normal: bool,
+    pub height_to_normal: HeightToNormalMethod,
+}
+
+impl TraceSet {
+    /// The strength of the height slope in the shaded normal (0 when normal mixing replaces it)
+    pub fn normal_height_strength(&self) -> f32 {
+        if self.height_in_normal { self.height_strength } else { 0.0 }
+    }
 }
 
 /// Everything a pass reads (cheap to clone: shared or copy-on-write data).
@@ -156,6 +174,7 @@ impl TraceScene {
         if lens <= 0.0 || along <= 1e-6 {
             return ray;
         }
+
         // The point this pixel sees on the focus plane, viewed from a random point of the lens.
         let depth = if focus > 0.0 { focus } else { cam.distance };
         let focal = ray.origin + ray.dir * ((depth - (ray.origin - cam.eye()).dot(fwd)) / along);
@@ -285,6 +304,13 @@ impl TraceDisplay {
     }
 }
 
+/// Light bounces after the camera hit, by default and at most
+pub const DEFAULT_BOUNCES: u32 = 6;
+pub const MAX_BOUNCES: u32 = 32;
+
+/// Most samples per pixel a render may take
+pub const MAX_TRACE_SAMPLES: u32 = 16384;
+
 /// Light transport settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TraceSettings {
@@ -294,7 +320,7 @@ pub struct TraceSettings {
 
 impl Default for TraceSettings {
     fn default() -> Self {
-        TraceSettings { bounces: 6 }
+        TraceSettings { bounces: DEFAULT_BOUNCES }
     }
 }
 
@@ -332,9 +358,22 @@ pub struct Tracer {
 }
 
 impl Tracer {
+    /// A view of `width × height` pixels (at least 1 a side)
     pub fn new(width: u32, height: u32) -> Tracer {
-        let (w, h) = (width.clamp(1, 8192), height.clamp(1, 8192));
-        Tracer { width: w, height: h, samples: 0, row: 0, acc: vec![Px::default(); (w * h) as usize] }
+        let (w, h) = (width.max(1), height.max(1));
+        Tracer { width: w, height: h, samples: 0, row: 0, acc: vec![Px::default(); w as usize * h as usize] }
+    }
+
+    /// [`Tracer::new`] that reports a view too large for memory instead of aborting
+    pub fn try_new(width: u32, height: u32) -> Result<Tracer, String> {
+        let (w, h) = (width.max(1), height.max(1));
+        let too_large = || format!("Not enough memory to path trace {w} x {h} pixels on the CPU");
+        let pixels = usize::try_from(u64::from(w) * u64::from(h)).map_err(|_| too_large())?;
+        let mut acc = Vec::new();
+        acc.try_reserve_exact(pixels).map_err(|_| too_large())?;
+        acc.resize(pixels, Px::default());
+
+        Ok(Tracer { width: w, height: h, samples: 0, row: 0, acc })
     }
 
     /// Add one sample per pixel.
@@ -383,12 +422,20 @@ impl Tracer {
 
     /// Tone-mapped sRGB pixels, row-major from the top.
     pub fn rgba8(&self, d: &TraceDisplay) -> Vec<u8> {
+        self.try_rgba8(d).unwrap_or_else(|_| std::alloc::handle_alloc_error(std::alloc::Layout::for_value(self.acc.as_slice())))
+    }
+
+    /// Resolve the frame, reporting allocation failures from the denoiser and the output image.
+    pub fn try_rgba8(&self, d: &TraceDisplay) -> Result<Vec<u8>, std::collections::TryReserveError> {
         let n = self.samples.max(1) as f32;
         let (w, h) = (self.width as f32, self.height as f32);
-        let denoised = if d.denoise { self.denoise() } else { Vec::new() };
-        let mut out = vec![0u8; self.acc.len() * 4];
+        let denoised = if d.denoise { self.denoise()? } else { Vec::new() };
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.acc.len() * 4)?;
+        out.resize(self.acc.len() * 4, 0);
+
         out.par_chunks_mut(4).zip(self.acc.par_iter()).enumerate().for_each(|(i, (o, px))| {
-            let uv = Vec2::new(((i as u32 % self.width) as f32 + 0.5) / w, ((i as u32 / self.width) as f32 + 0.5) / h);
+            let uv = Vec2::new(((i % self.width as usize) as f32 + 0.5) / w, ((i / self.width as usize) as f32 + 0.5) / h);
             let a = px.hits / n;
             let misses = n - px.hits;
             let back = if misses > 0.0 { backdrop(uv, d).lerp(tonemap(px.env / misses, d), d.env_opacity.clamp(0.0, 1.0)) } else { backdrop(uv, d) };
@@ -404,7 +451,8 @@ impl Tracer {
                 *o = 255;
             }
         });
-        out
+
+        Ok(out)
     }
 }
 
@@ -413,68 +461,87 @@ impl Tracer {
     /// reflectance (so texture detail stays sharp), filtered five times with growing steps, its
     /// weights falling off across normal, depth and luminance edges (scaled by the estimated
     /// noise), then multiplied back. Returns the mean radiance per pixel.
-    fn denoise(&self) -> Vec<Vec3> {
+    fn denoise(&self) -> Result<Vec<Vec3>, std::collections::TryReserveError> {
+        const MIN_REFLECTANCE: f32 = 0.02;
+        const LUMINANCE_SIGMAS: f32 = 4.0;
+        const LUMINANCE_FLOOR: f32 = 1e-3;
+        const NORMAL_EXPONENT: i32 = 64;
+        const DEPTH_TOLERANCE: f32 = 0.01;
+        const DEPTH_FLOOR: f32 = 1e-3;
+        const MIN_TOTAL_WEIGHT: f32 = 1e-8;
+
         let (w, h) = (self.width as usize, self.height as usize);
-        struct G {
-            illum: Vec3,
-            albedo: Vec3,
-            normal: Vec3,
-            depth: f32,
-            var: f32,
-            hit: bool,
-        }
-        let guides: Vec<G> = self
-            .acc
+        let mut guides = Vec::new();
+        guides.try_reserve_exact(self.acc.len())?;
+        let mut current = Vec::new();
+        current.try_reserve_exact(self.acc.len())?;
+        self.acc
             .par_iter()
-            .map(|px| {
-                let n = px.hits.max(1.0);
-                let albedo = (px.albedo / n).max(Vec3::splat(0.02));
-                let mean = px.hit / n;
-                let var = (px.hit_lum2 / n - luminance(mean).powi(2)).max(0.0) / n;
-                let a = luminance(albedo).max(0.02);
-                G { illum: mean / albedo, albedo, normal: px.normal.normalize_or(Vec3::Z), depth: px.depth / n, var: var / (a * a), hit: px.hits > 0.0 }
+            .map(|pixel| {
+                let hits = pixel.hits.max(1.0);
+                let albedo = (pixel.albedo / hits).max(Vec3::splat(MIN_REFLECTANCE));
+                let mean = pixel.hit / hits;
+                let mean_variance = (pixel.hit_lum2 / hits - luminance(mean).powi(2)).max(0.0) / hits;
+                let albedo_luminance = luminance(albedo).max(MIN_REFLECTANCE);
+                let guide = DenoiseGuide { albedo, normal: pixel.normal.normalize_or(Vec3::Z), depth: pixel.depth / hits, hit: pixel.hits > 0.0 };
+                (guide, (mean / albedo, mean_variance / (albedo_luminance * albedo_luminance)))
             })
-            .collect();
-        const H: [f32; 5] = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
-        let mut cur: Vec<(Vec3, f32)> = guides.iter().map(|g| (g.illum, g.var)).collect();
+            .unzip_into_vecs(&mut guides, &mut current);
+
+        const KERNEL: [f32; 5] = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
+        let mut next = Vec::new();
+        next.try_reserve_exact(guides.len())?;
+
         for step in [1usize, 2, 4, 8, 16] {
-            let prev = cur;
-            cur = (0..w * h)
+            (0..guides.len())
                 .into_par_iter()
                 .map(|i| {
-                    let (Some(p), Some(&(ip, vp))) = (guides.get(i), prev.get(i)) else { return (Vec3::ZERO, 0.0) };
+                    let (Some(p), Some(&(illumination, variance))) = (guides.get(i), current.get(i)) else { return (Vec3::ZERO, 0.0) };
                     if !p.hit {
-                        return (ip, vp);
+                        return (illumination, variance);
                     }
+
                     let (x, y) = ((i % w) as i64, (i / w) as i64);
-                    let sigma_l = 4.0 * vp.sqrt() + 1e-3;
-                    let (mut sum, mut wsum, mut vsum) = (Vec3::ZERO, 0.0f32, 0.0f32);
-                    for (j, hy) in H.iter().enumerate() {
-                        for (k, hx) in H.iter().enumerate() {
-                            let qx = x + (k as i64 - 2) * step as i64;
-                            let qy = y + (j as i64 - 2) * step as i64;
-                            if qx < 0 || qy < 0 || qx >= w as i64 || qy >= h as i64 {
+                    let luminance_scale = LUMINANCE_SIGMAS * variance.sqrt() + LUMINANCE_FLOOR;
+                    let (mut sum, mut weight_sum, mut variance_sum) = (Vec3::ZERO, 0.0f32, 0.0f32);
+                    for (j, hy) in KERNEL.iter().enumerate() {
+                        for (k, hx) in KERNEL.iter().enumerate() {
+                            let sample_x = x + (k as i64 - 2) * step as i64;
+                            let sample_y = y + (j as i64 - 2) * step as i64;
+                            if sample_x < 0 || sample_y < 0 || sample_x >= w as i64 || sample_y >= h as i64 {
                                 continue;
                             }
-                            let qi = qy as usize * w + qx as usize;
-                            let (Some(q), Some(&(iq, vq))) = (guides.get(qi), prev.get(qi)) else { continue };
+
+                            let sample_index = sample_y as usize * w + sample_x as usize;
+                            let (Some(q), Some(&(sample_illumination, sample_variance))) = (guides.get(sample_index), current.get(sample_index)) else {
+                                continue;
+                            };
+
                             if !q.hit {
                                 continue;
                             }
-                            let wn = p.normal.dot(q.normal).max(0.0).powi(64);
-                            let wz = (-(p.depth - q.depth).abs() / (0.01 * p.depth.max(1e-3) * step as f32)).exp();
-                            let wl = (-(luminance(ip) - luminance(iq)).abs() / sigma_l).exp();
-                            let wt = hx * hy * wn * wz * wl;
-                            sum += iq * wt;
-                            wsum += wt;
-                            vsum += wt * wt * vq;
+
+                            let normal_weight = p.normal.dot(q.normal).max(0.0).powi(NORMAL_EXPONENT);
+                            let depth_weight = (-(p.depth - q.depth).abs() / (DEPTH_TOLERANCE * p.depth.max(DEPTH_FLOOR) * step as f32)).exp();
+                            let luminance_weight = (-(luminance(illumination) - luminance(sample_illumination)).abs() / luminance_scale).exp();
+                            let weight = hx * hy * normal_weight * depth_weight * luminance_weight;
+                            sum += sample_illumination * weight;
+                            weight_sum += weight;
+                            variance_sum += weight * weight * sample_variance;
                         }
                     }
-                    if wsum > 1e-8 { (sum / wsum, vsum / (wsum * wsum)) } else { (ip, vp) }
+                    if weight_sum > MIN_TOTAL_WEIGHT { (sum / weight_sum, variance_sum / (weight_sum * weight_sum)) } else { (illumination, variance) }
                 })
-                .collect();
+                .collect_into_vec(&mut next);
+            std::mem::swap(&mut current, &mut next);
         }
-        cur.iter().zip(&guides).map(|((illum, _), g)| *illum * g.albedo).collect()
+        drop(next);
+
+        let mut radiance = Vec::new();
+        radiance.try_reserve_exact(current.len())?;
+        radiance.extend(current.into_iter().zip(guides).map(|((illum, _), guide)| illum * guide.albedo));
+
+        Ok(radiance)
     }
 }
 
@@ -488,6 +555,7 @@ fn tonemap(hdr: Vec3, d: &TraceDisplay) -> Vec3 {
     if !d.aces {
         return x.min(Vec3::ONE);
     }
+
     let v = x * 0.6;
     ((v * (v * 2.51 + 0.03)) / (v * (v * 2.43 + 0.59) + 0.14)).clamp(Vec3::ZERO, Vec3::ONE)
 }
@@ -554,7 +622,6 @@ fn surface(scene: &TraceScene, triangle: u32, u: f32, v: f32, origin: Vec3, dire
     // Match the minimum roughness in the GPU tracer
     const SPECULAR_ROUGHNESS_FLOOR: f32 = 0.045;
     const SHEEN_ROUGHNESS_FLOOR: f32 = 0.07;
-    const HEIGHT_SLOPE_UV_DIVISOR: f32 = 16.0;
 
     let mesh = &scene.mesh;
     let first_index = triangle as usize * 3;
@@ -588,21 +655,20 @@ fn surface(scene: &TraceScene, triangle: u32, u: f32, v: f32, origin: Vec3, dire
     let sample_channel = |channel: Channel| surface_texel.map_or_else(|| channel.default_value(), |(set, _, [x, y])| set.composite.value(channel, x, y));
     let base = Vec3::from(sample_channel(Channel::BaseColor));
 
-    // A unit height across one sixteenth of the UV width tilts 45°
-    // A smaller tile reduces the number of texels across that span
+    // A unit height over a sixteenth of either UV axis tilts 45°
     let height_normal = surface_texel.map_or(Vec3::Z, |(set, [width, height], [x, y])| {
-        let strength = set.height_strength * set.composite.resolution as f32 / HEIGHT_SLOPE_UV_DIVISOR * set.composite.block_scales.at(x, y);
+        let strength = set.normal_height_strength() / HEIGHT_SPAN * set.composite.block_scales.at(x, y);
         if strength == 0.0 {
             return Vec3::Z;
         }
 
-        // Neighbors wrap independently across each axis
-        let previous = |position, size| if position == 0 { size - 1 } else { position - 1 };
-        let next = |position, size| if position + 1 == size { 0 } else { position + 1 };
-        let height_at = |x, y| set.composite.value(Channel::Height, x, y)[0];
-        let slope_x = height_at(next(x, width), y) - height_at(previous(x, width), y);
-        let slope_y = height_at(x, next(y, height)) - height_at(x, previous(y, height));
-        Vec3::new(-slope_x * 0.5 * strength, slope_y * 0.5 * strength, 1.0).normalize_or(Vec3::Z)
+        let [slope_x, slope_y] = set.height_to_normal.slope(|dx, dy| {
+            let x = (x as i32 + dx).rem_euclid(width as i32) as u32;
+            let y = (y as i32 + dy).rem_euclid(height as i32) as u32;
+            set.composite.value(Channel::Height, x, y)[0]
+        });
+        let scale_y = height as f32 * set.height_y_factor;
+        Vec3::new(-slope_x * width as f32 * strength, slope_y * scale_y * strength, 1.0).normalize_or(Vec3::Z)
     });
 
     let detail = (Vec3::from(sample_channel(Channel::Normal)) * 2.0 - Vec3::ONE).normalize_or(Vec3::Z);
@@ -747,6 +813,7 @@ impl Ggx {
         if l.z <= 0.0 {
             return None;
         }
+
         let h = (l + self.v).normalize_or(Vec3::Z);
         let d = self.d(h);
         let g1v = smith_g1(self.v, self.at, self.ab);
@@ -909,6 +976,7 @@ fn fresnel_dielectric(cos_i: f32, eta: f32) -> f32 {
     if sin2_t >= 1.0 {
         return 1.0;
     }
+
     let cos_t = (1.0 - sin2_t).sqrt();
     let rs = (eta * cos_i - cos_t) / (eta * cos_i + cos_t);
     let rp = (cos_i - eta * cos_t) / (cos_i + eta * cos_t);
@@ -936,6 +1004,7 @@ fn dielectric(s: &Surface, v: Vec3, ior: f32, rng: &mut Rng) -> Option<(Vec3, Ve
         let ll = lobe.local(l);
         return (l.dot(s.geo) > 0.0 && ll.z > 0.0).then(|| (l, Vec3::splat(smith_g1(ll, a, a))));
     }
+
     let cos_t = (1.0 - eta * eta * (1.0 - cos_i * cos_i)).max(0.0).sqrt();
     let l = (h * (eta * cos_i - cos_t) - v * eta).normalize_or(-v);
     let ll = lobe.local(l);
@@ -969,6 +1038,7 @@ fn random_walk(scene: &TraceScene, s: &Surface, rng: &mut Rng) -> Option<(Vec3, 
             let out = if n.dot(d) > 0.0 { n } else { -n };
             return w.is_finite().then_some((p + d * hit.t, out, w));
         }
+
         let tr = (-sigma * t).exp();
         w *= sigma * tr / mean(sigma * tr).max(1e-30);
         p += d * t;
@@ -1124,6 +1194,14 @@ mod tests {
     }
 
     #[test]
+    fn a_cpu_trace_keeps_a_size_above_8192_and_reports_one_beyond_memory() {
+        let wide = Tracer::try_new(9000, 1).unwrap();
+
+        assert_eq!((wide.width, wide.height), (9000, 1), "no side is clamped");
+        assert!(Tracer::try_new(u32::MAX, u32::MAX).is_err(), "too large for memory is an error, not an abort");
+    }
+
+    #[test]
     fn renders_the_mesh_over_the_backdrop_and_converges() {
         let s = scene("Studio Soft");
         let mut tr = Tracer::new(48, 32);
@@ -1259,7 +1337,72 @@ mod tests {
                 }
             }
         }
-        TraceScene::new(mesh, bvh, vec![TraceSet { material: 0, composite, height_strength: 0.0 }], env, 0.0)
+        TraceScene::new(
+            mesh,
+            bvh,
+            vec![TraceSet {
+                material: 0,
+                composite,
+                height_strength: 0.0,
+                height_y_factor: 1.0,
+                height_in_normal: true,
+                height_to_normal: texturecraft_core::HeightToNormalMethod::Smooth,
+            }],
+            env,
+            0.0,
+        )
+    }
+
+    /// How far the shaded normal of a plane leans from straight up under a height ramp along x or along y over `texture_set`'s atlas
+    fn ramp_tilt(texture_set: &texturecraft_core::TextureSet, along_x: bool) -> f32 {
+        let mesh = Arc::new(primitives::plane(2.0, 1));
+        let bvh = Arc::new(Bvh::new(&mesh));
+        let ((width, height), (block_width, block_height)) = (texture_set.size(), texture_set.block_size());
+        let mut composite = Composite::with_size(&[Channel::Height], width, height);
+        let img = composite.channels.get_mut(&Channel::Height).unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                // The same rise per block side along either side
+                let rise = if along_x { x as f32 / block_width as f32 } else { y as f32 / block_height as f32 };
+                img.set(x, y, &[texturecraft_texel::to_u16(rise * 0.5)]);
+            }
+        }
+        let set = TraceSet {
+            material: 0,
+            composite,
+            height_strength: texture_set.atlas_height_strength(),
+            height_y_factor: texture_set.atlas_height_y_factor(),
+            height_in_normal: true,
+            height_to_normal: HeightToNormalMethod::Sharp,
+        };
+        let env = Arc::new(EnvImage { width: 8, height: 4, data: vec![[1.0; 3]; 32] });
+        let s = TraceScene::new(mesh, bvh, vec![set], env, 0.0);
+        let (o, d) = (Vec3::new(0.1, 1.0, 0.1), Vec3::NEG_Y);
+        let hit = s.bvh.closest(o, d, f32::MAX).unwrap();
+        let surf = surface(&s, hit.tri, hit.u, hit.v, o, d, hit.t).unwrap();
+        surf.n.angle_between(Vec3::Y)
+    }
+
+    #[test]
+    fn a_wide_set_tilts_the_normal_alike_for_the_same_rise_along_either_side() {
+        let mut wide = texturecraft_core::TextureSet::new("wide", 0, 128);
+        wide.set_size(128, 64);
+
+        let (across, down) = (ramp_tilt(&wide, true), ramp_tilt(&wide, false));
+
+        assert!(across > 0.05, "the ramp tilts the normal: {across}");
+        assert!((across - down).abs() < 0.1 * across, "across {across} down {down}");
+    }
+
+    #[test]
+    fn a_uv_tile_row_tilts_the_normal_alike_for_the_same_rise_along_either_side_of_a_tile() {
+        let mut row = texturecraft_core::TextureSet::new("row", 0, 64);
+        row.uv_tiles = vec![1001, 1002];
+
+        let (across, down) = (ramp_tilt(&row, true), ramp_tilt(&row, false));
+
+        assert!(across > 0.05, "the ramp tilts the normal: {across}");
+        assert!((across - down).abs() < 0.1 * across, "across {across} down {down}");
     }
 
     /// Mean radiance of parallel rays over the whole disc of the sphere (grazing hits included)
@@ -1274,6 +1417,7 @@ mod tests {
             if x * x + y * y > 0.97 {
                 continue;
             }
+
             sum += trace(&s, Vec3::new(x, y, 4.0), Vec3::NEG_Z, &TraceSettings { bounces: 8 }, s.env_rotation.sin_cos(), &mut rng)
                 .map_or(Vec3::ZERO, |s| s.radiance);
             n += 1;
@@ -1475,7 +1619,14 @@ mod tests {
     fn dielectric_scene(display: &DisplaySettings) -> TraceScene {
         let mesh = Arc::new(primitives::sphere(1.0, 32, 16));
         let bvh = Arc::new(Bvh::new(&mesh));
-        let sets = vec![TraceSet { material: 0, composite: dielectric_composite(), height_strength: 0.0 }];
+        let sets = vec![TraceSet {
+            material: 0,
+            composite: dielectric_composite(),
+            height_strength: 0.0,
+            height_y_factor: 1.0,
+            height_in_normal: true,
+            height_to_normal: HeightToNormalMethod::Sharp,
+        }];
         TraceScene::for_display_env(mesh, bvh, sets, display, Arc::new(crate::ibl::environment("Studio Soft", 32)))
     }
 
@@ -1497,7 +1648,14 @@ mod tests {
         let height = composite.channels.get_mut(&Channel::Height).unwrap();
         height.set(3, 0, &[u16::MAX]);
         height.set(0, 4, &[u16::MAX]);
-        let sets = vec![TraceSet { material: 0, composite, height_strength: 1.0 }];
+        let sets = vec![TraceSet {
+            material: 0,
+            composite,
+            height_strength: 1.0,
+            height_y_factor: 1.0,
+            height_in_normal: true,
+            height_to_normal: HeightToNormalMethod::Sharp,
+        }];
         let scene = TraceScene::new(mesh, bvh, sets, Arc::new(crate::ibl::environment("Studio Soft", 8)), 0.0);
 
         let normal = surface(&scene, 0, 0.25, 0.25, Vec3::Y, Vec3::NEG_Y, 1.0).unwrap().n;
@@ -1516,7 +1674,8 @@ mod tests {
         project.texture_sets.push(set);
         project.display = display.clone();
         let coverage = vec![true; (composite.resolution * composite.resolution) as usize];
-        let input = ExportInput { project: &project, ts: 0, composite: &composite, baked: &Default::default(), coverage: &coverage, mesh_name: "sphere" };
+        let input =
+            ExportInput { project: &project, ts: 0, composite: &composite, baked: &Default::default(), coverage: &coverage, seams: None, mesh_name: "sphere" };
         let f0 = |component| SourceRef::Virtual { map: VirtualMap::F0, component };
         let channels = vec![(Dest::R, f0(0)), (Dest::G, f0(1)), (Dest::B, f0(2))];
         let map = MapSpec { file: "f0".into(), format: FileFormat::Exr, bit_depth: 32, channels, inverted: Vec::new() };
