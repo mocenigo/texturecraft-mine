@@ -40,16 +40,42 @@ pub(crate) fn run(app: &mut TextureCraftApp, ctx: &egui::Context) {
             _ => crate::menus::invoke(app, ctx, &command.id),
         }
     }
+    // A key equivalent reaches the app as a key press, which the UI runs. A minimized window runs
+    // `logic` alone, so run Quit here from the press AppKit delivered instead of waiting for restore.
+    let platform = craft_keymap::egui::platform(ctx);
+    if ctx.input(|input| input.viewport().minimized == Some(true))
+        && let Some(quit) = crate::keymap::shortcut_of(&app.ui.keymap, "ui.quit").and_then(crate::keymap::parse)
+        && ctx.input_mut(|input| {
+            let mut pressed = false;
+            input.events.retain(|event| {
+                let hit = matches!(event, egui::Event::Key { key, pressed: true, modifiers, .. }
+                    if craft_keymap::egui::matches(&quit, *key, modifiers, platform));
+                pressed |= hit;
+                !hit
+            });
+            pressed
+        })
+    {
+        crate::menus::invoke(app, ctx, "ui.quit");
+    }
 }
 
-/// After the UI: bring the AppKit menus up to date; the bar as it is now is the key, so they are never stale.
+/// After the UI: bring the AppKit menus up to date. The key is the state each item shows and the
+/// things its labels read, so the bar is built (and laid out) only when one of them moves.
 pub(crate) fn sync(app: &mut TextureCraftApp) {
     let Some(mut menu) = app.native_menu.take() else { return };
-    let bar = bar(app);
-    for c in menu.sync_with(&(&bar, &app.ui.keymap), || layout(app, &bar)) {
+    let states = states(app);
+    let key = (&states, &app.ui.keymap, &app.ui.recent, &app.ui.prefs.language, app.session.project_open, app.session.tool.tool.label());
+    for c in menu.sync_with(&key, || layout(app, &bar(app))) {
         log::info!("menu: {} is {} on macOS and {} in TextureCraft, which keeps it", c.shortcut.portable(), c.system, c.command.id);
     }
     app.native_menu = Some(menu);
+}
+
+/// What each catalog item shows: whether it is enabled and its check mark. Cheap to read, and equal
+/// from one pass to the next while the menus would be the same.
+fn states(app: &TextureCraftApp) -> Vec<(bool, Option<bool>)> {
+    CATALOG.iter().filter(|item| item.label != "-").map(|item| (enabled(app, item.id), checked(app, item.id))).collect()
 }
 
 /// The catalog's menus as they are now: labels, shortcuts, enabled and checked, and the recent projects.
@@ -72,10 +98,21 @@ pub(crate) fn bar(app: &TextureCraftApp) -> MenuBar {
             continue;
         }
         let in_reach = item.sub != Some("More Save Options") || app.session.project_open;
-        let mut row = Row::new(&path, CommandRef::new(item.id), item_label(app, item))
+        let mut label = item_label(app, item).to_string();
+        let mut shortcut = None;
+        if let Some(chord) = crate::keymap::shortcut_of(&app.ui.keymap, item.id).and_then(crate::keymap::parse) {
+            // AppKit shows only chords with Command or Control; a tool key (F8, B, Tab) keeps its
+            // hint in the label, as the in-window menu showed it beside the item.
+            if chord.has_command() {
+                shortcut = Some(chord);
+            } else {
+                label = format!("{label}  {}", chord.display(craft_keymap::Platform::current()));
+            }
+        }
+        let mut row = Row::new(&path, CommandRef::new(item.id), label)
             .enabled(in_reach && enabled(app, item.id))
             .kind(checked(app, item.id).map_or(ItemKind::Plain, ItemKind::Check));
-        if let Some(chord) = crate::keymap::shortcut_of(&app.ui.keymap, item.id).and_then(crate::keymap::parse) {
+        if let Some(chord) = shortcut {
             row = row.shortcut(chord);
         }
         rows.push(row);
@@ -99,6 +136,20 @@ mod tests {
     use egui_kittest::Harness;
 
     use crate::TextureCraftApp;
+
+    #[test]
+    fn a_pass_that_changes_nothing_keeps_the_menu_key() {
+        let mut h = Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .build_eframe(|cc| TextureCraftApp::new(cc, texturecraft_engine::sample_session(128, 32).unwrap()));
+        h.run();
+        let before = super::states(h.state());
+        h.run();
+        assert_eq!(before, super::states(h.state()), "a pass that changed nothing leaves the menus as they are");
+        let checkable = h.state().ui.hide_ui;
+        h.state_mut().ui.hide_ui = !checkable;
+        assert_ne!(before, super::states(h.state()), "a check mark that moved moves the key");
+    }
 
     #[test]
     fn minimize_gives_cmd_m_to_a_user_binding_outside_the_menus() {
