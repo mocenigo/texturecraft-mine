@@ -10,6 +10,7 @@
 pub mod axis_frame;
 mod baked_maps;
 pub mod below;
+pub mod cache_budget;
 mod channel_store;
 mod curvature_size_level;
 pub mod curvature_sizes;
@@ -23,6 +24,7 @@ pub mod eval;
 mod fabric;
 mod field_cache;
 mod field_cache_key;
+pub mod field_recipe;
 pub mod fill_copies;
 pub mod fill_copy;
 mod fill_depth;
@@ -31,6 +33,7 @@ mod flatten_folder_error;
 pub mod frame_placement;
 mod fur_lock;
 mod generator_maps;
+pub mod generator_terms;
 mod grunge_pattern;
 mod held_fields;
 mod histogram_scan;
@@ -55,6 +58,7 @@ mod slope_texel;
 mod slot_placement;
 mod soft_box;
 pub mod solo;
+pub mod stencil_samples;
 pub mod store;
 mod texel_edge;
 mod texture_layer;
@@ -98,5 +102,5 @@ pub mod distance_test_hooks {
     pub use crate::distance_envelope::DistanceEnvelope;
     pub use crate::shape_distance::{edge_distances, trail_distances};
 }
-pub use thumb::{THUMB_TEXELS, ThumbImage, ThumbTarget};
+pub use thumb::{THUMB_TEXELS, ThumbImage, ThumbOutput, ThumbPlan, ThumbTarget};
 pub use tile_pattern::{TileLayout, prepare_tile_layout};

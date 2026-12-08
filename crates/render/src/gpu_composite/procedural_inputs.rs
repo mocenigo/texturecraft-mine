@@ -2,6 +2,11 @@ use super::{
     AnchorInputs, BTreeSet, CurvatureDetail, CurvatureMode, ENVIRONMENT_WORDS, Filter, ImageUse, LOOKUP_WORDS, MaterialImages, NEIGHBOURHOOD_OPCODE,
     NeighbourhoodFilter, Operation, Zeroable,
 };
+use super::{BTreeMap, generator_p2, gpu_curvature, p3b};
+use texturecraft_core::{TileGrid, UDIM_RANGE};
+
+/// A UV tile without its image in a tile-image table (`TILE_IMAGE_ABSENT` in composite.wgsl)
+pub(crate) const TILE_IMAGE_ABSENT: u32 = 0xffff_fffe;
 
 pub(super) struct ProceduralInputs {
     /// Texels per side of a UV tile at the base stage's scale (the set's resolution, or a UV
@@ -18,8 +23,11 @@ pub(super) struct ProceduralInputs {
     pub(super) levels: Vec<u32>,
     /// P8: each generator stage's (filter, cell) at those further scales, by generator stage
     pub(super) generator_levels: Vec<Vec<(Option<NeighbourhoodFilter>, u32)>>,
+    /// P1: the second stage of a generator stage (by index), its blur at each UV tile scale: the
+    /// global blur after a section adjusted between the two
+    pub(super) generator_second_stages: BTreeMap<usize, Vec<Option<NeighbourhoodFilter>>>,
     pub(super) ramp_words: Vec<u32>,
-    pub(super) curvature_sizes: [bool; CurvatureDetail::BLURRED_SIZES],
+    pub(super) curvature_sizes: [bool; gpu_curvature::SIZES],
     pub(super) filters: Vec<(Filter, f32)>,
     pub(super) materials: MaterialImages,
     pub(super) generator_stages: Vec<(Option<NeighbourhoodFilter>, u32)>,
@@ -41,6 +49,16 @@ pub(super) struct ProceduralInputs {
     pub(super) bake_rows: bool,
     /// The image inputs (`register_input` references) read as colour (`register_color_input`).
     pub(super) color_inputs: BTreeSet<u32>,
+    /// P3b: the whole-map generator fields, one array layer each (`p3b::operation`)
+    pub(super) p3b_fields: Vec<p3b::field_request::FieldRequest>,
+    /// P2: the generators' micro details
+    pub(super) micro: generator_p2::MicroPlan,
+    /// P8: the UV tile atlas's grid of blocks (None for a classic set), where a fill with one
+    /// image per UV tile finds each block's image (`pack_tile_images`)
+    pub(super) tile_grid: Option<TileGrid>,
+    /// The tile-image tables packed so far (`pack_tile_images`): their tiles, how their images
+    /// are read, and their offset
+    pub(super) tile_tables: Vec<(BTreeMap<u32, String>, ImageUse, u32)>,
 }
 
 impl ProceduralInputs {
@@ -52,8 +70,9 @@ impl ProceduralInputs {
             block: resolution,
             levels: Vec::new(),
             generator_levels: Vec::new(),
+            generator_second_stages: BTreeMap::new(),
             ramp_words: Vec::new(),
-            curvature_sizes: [false; CurvatureDetail::BLURRED_SIZES],
+            curvature_sizes: [false; gpu_curvature::SIZES],
             filters: Vec::new(),
             materials: MaterialImages::default(),
             generator_stages: Vec::new(),
@@ -65,7 +84,38 @@ impl ProceduralInputs {
             environment_word: None,
             bake_rows: false,
             color_inputs: BTreeSet::new(),
+            p3b_fields: Vec::new(),
+            micro: generator_p2::MicroPlan::default(),
+            tile_grid: None,
+            tile_tables: Vec::new(),
         }
+    }
+
+    /// The side-table table of one image per UV tile, read by `uv_tile_image` in WGSL: the
+    /// grid's columns and rows, then each atlas block's image record row by row (filled when the
+    /// atlas is laid out, `u32::MAX` while the image is missing), [`TILE_IMAGE_ABSENT`] where the
+    /// block's UV tile has no image: a fill covers nothing there. A classic set is the one tile
+    /// 1001, else the first image, as the CPU's `Texel::tile_image` reads it. The same tiles read
+    /// the same way share one table. None when the side table is full.
+    pub(super) fn pack_tile_images(&mut self, tiles: &BTreeMap<u32, String>, usage: ImageUse) -> Option<u32> {
+        if let Some(&(_, _, table)) = self.tile_tables.iter().find(|(packed, packed_usage, _)| packed == tiles && *packed_usage == usage) {
+            return Some(table);
+        }
+
+        let image = |udim: u32| tiles.get(&udim).filter(|name| !name.is_empty());
+        let (grid, names): ((u32, u32), Vec<Option<&String>>) = match self.tile_grid {
+            Some(grid) => ((grid.cols, grid.rows), (0..grid.rows).flat_map(|row| (0..grid.cols).map(move |column| image(grid.udim(column, row)))).collect()),
+            None => ((1, 1), vec![tiles.get(UDIM_RANGE.start()).or_else(|| tiles.values().next()).filter(|name| !name.is_empty())]),
+        };
+        let table = self.pack_words(&[grid.0, grid.1])?;
+        for name in names {
+            match name {
+                Some(name) => self.pack_image(name, usage)?,
+                None => self.pack_words(&[TILE_IMAGE_ABSENT])?,
+            };
+        }
+        self.tile_tables.push((tiles.clone(), usage, table));
+        Some(table)
     }
 
     /// [`Self::register_input`] for an input read as colour: a neighbourhood stage's field then
