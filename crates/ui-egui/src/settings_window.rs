@@ -61,6 +61,10 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
     }
 
     let native = native_viewport(app, ctx);
+    #[cfg(not(target_arch = "wasm32"))]
+    let panel_open = app.file_dialogs.pending() > 0;
+    #[cfg(target_arch = "wasm32")]
+    let panel_open = false;
     let opening = app.ui.windows.settings_draft.is_none();
     let mut draft = app.ui.windows.settings_draft.take().unwrap_or_else(|| SettingsDraft::of(app));
     let mut open = true;
@@ -164,7 +168,12 @@ pub(crate) fn show(app: &mut TextureCraftApp, ctx: &egui::Context) {
         let mut escape = false;
         // A modal settings window is neither minimised nor zoomed, as the platform's own settings windows;
         // its width fits the pages, so it resizes only in height (the pages scroll).
+        // Above the project window while the app is active, so a click there never covers it; behind other apps' windows,
+        // and at the normal level while a folder panel it asked for is open, which would otherwise open beneath it
+        let active = ctx.input(|input| input.raw.viewports.values().any(|info| info.focused == Some(true)));
+        let level = if active && !panel_open { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
         let window = crate::os_window::builder()
+            .with_window_level(level)
             .with_title(title)
             .with_inner_size(size)
             .with_min_inner_size(vec2(size.x, WINDOW_CHROME_HEIGHT_POINTS))
