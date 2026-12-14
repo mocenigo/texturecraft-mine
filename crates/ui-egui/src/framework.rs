@@ -144,7 +144,7 @@ impl TextureCraftApp {
 
         // Tab moves focus while a dialog holds the window
         root.tab_toggles_chrome = !editing && !input_blocked && crate::keymap::shortcut_of(&self.ui.keymap, "ui.hideUi") == Some("Tab");
-        let app_modal = input_blocked.then_some(ViewportId::ROOT);
+        let app_modal = crate::settings_window::native_viewport(self, ctx).or_else(|| input_blocked.then_some(ViewportId::ROOT));
         FrameInput::new(root).commands(CommandInput::new().overrides(command_overrides())).host(Arc::clone(&self.framework_host)).app_modal(app_modal)
     }
 
