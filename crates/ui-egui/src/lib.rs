@@ -515,7 +515,7 @@ pub struct TextureCraftApp {
     /// macOS: the Unsaved Changes question as the system's sheet on the project window; `None` (no window, or the
     /// sheet could not be shown) asks in the app's own dialog.
     #[cfg(target_os = "macos")]
-    pub(crate) save_sheet: Option<craft_dialogs::Dialogs<()>>,
+    pub(crate) save_sheet: Option<craft_dialogs::Dialogs<windows::SheetAsk>>,
     /// The resolved keymap and its key dispatcher.
     pub(crate) bindings: keymap::Bindings,
     #[cfg(any(target_os = "macos", test))]
