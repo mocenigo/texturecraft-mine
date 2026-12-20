@@ -27,7 +27,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "viewport.frameSelection",
             "Frame texture set",
             ["Viewport"],
-            Some("Shift+F"),
+            None,
             "{} → the camera, framing the active texture set's geometry",
             always,
             |s, _| frame_target(s, FrameTarget::Selection)
@@ -148,7 +148,7 @@ fn frame_target(s: &mut Session, target: FrameTarget) -> Result<Value> {
 }
 
 fn set_view(s: &mut Session, v: ViewMode) -> Result<Value> {
-    if s.bake_preview.is_some() {
+    if s.bake_preview_takes_view() {
         // During a bake the view follows the preview: a mesh map pins it, another mode comes back afterwards
         s.bake_preview_user_view(v);
     } else {
@@ -322,6 +322,8 @@ fn display(s: &mut Session, p: &Value) -> Result<Value> {
     let (environment_before, rotation_before_degrees) = (s.doc.project.display.environment.clone(), s.doc.project.display.env_rotation);
     let settings = &mut s.doc.project.display;
     let (ior_before, ior_specular_before, spec_gloss_before) = (settings.ior, settings.ior_specular, settings.spec_gloss);
+    let (ao_intensity_before, scatter_color_before, scatter_radius_before) = (settings.ao_intensity, settings.scatter_color, settings.scatter_radius);
+    let (parallax_before, displacement_before) = (settings.parallax, settings.displacement);
 
     if let Some(picked) = environment {
         settings.environment = picked;
@@ -386,8 +388,15 @@ fn display(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
-    let saved_settings_changed =
-        settings.ior_specular != ior_specular_before || (settings.ior_specular && (settings.ior != ior_before || settings.spec_gloss != spec_gloss_before));
+    // The settings the Shader Settings panel edits are saved with the project; the viewport's own settings are not
+    let saved_settings_changed = settings.ior_specular != ior_specular_before
+        || settings.ior != ior_before
+        || settings.spec_gloss != spec_gloss_before
+        || settings.ao_intensity != ao_intensity_before
+        || settings.scatter_color != scatter_color_before
+        || settings.scatter_radius != scatter_radius_before
+        || settings.parallax != parallax_before
+        || settings.displacement != displacement_before;
 
     // The field of view applies to the view only when set (a saved camera keeps its own)
     if f32p(p, "fov").is_some() {
@@ -488,6 +497,20 @@ mod tests {
         assert!(revisions(&s).iter().zip(&soloed).all(|(after, before)| after != before), "the soloed layer is drawn and lit");
     }
 
+    /// The shader model and the index of refraction are saved with the project whether or not the index drives reflectance
+    #[test]
+    fn a_shader_model_or_index_edit_marks_the_project_modified_without_ior_specular() {
+        for params in [json!({"specGloss": true}), json!({"ior": 1.8})] {
+            let mut s = sphere_session();
+            s.modified = false;
+            assert!(!s.doc.project.display.ior_specular);
+
+            execute(&mut s, "display.set", &params).unwrap();
+
+            assert!(s.modified, "{params}");
+        }
+    }
+
     #[test]
     fn camera_set_rejects_an_invalid_target_without_changing_the_camera() {
         let mut session = sphere_session();
@@ -561,28 +584,40 @@ mod tests {
 
     #[test]
     fn an_image_resource_can_be_shown_as_the_view() {
-        let mut s = sphere_session();
-        assert!(execute(&mut s, "viewport.view", &json!({"mode": "image"})).is_err(), "the image is required");
-        assert!(execute(&mut s, "viewport.view", &json!({"mode": "image", "image": "stone.png"})).is_err(), "unknown resources are rejected");
-        assert_eq!(s.view, ViewMode::Material);
-        assert!(s.image_view_rgba(8).is_none(), "no image is chosen");
+        let mut session = sphere_session();
+        assert!(execute(&mut session, "viewport.view", &json!({"mode": "image"})).is_err(), "the image is required");
+        assert!(execute(&mut session, "viewport.view", &json!({"mode": "image", "image": "stone.png"})).is_err(), "unknown resources are rejected");
+        assert_eq!(session.view, ViewMode::Material);
+        assert!(session.image_view_rgba((8, 8)).is_none(), "no image is chosen");
 
         let mut png = Vec::new();
-        let img = image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba([if x == 0 { 255 } else { 0 }, if y == 0 { 255 } else { 0 }, 0, 255]));
-        image::DynamicImage::ImageRgba8(img).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
-        let name = s.import_resource_bytes("stone.png", png).unwrap();
-        execute(&mut s, "viewport.view", &json!({"mode": "image", "image": name})).unwrap();
-        assert_eq!((s.view, s.view_image.as_deref()), (ViewMode::Image, Some(name.as_str())));
+        let image = image::RgbaImage::from_fn(2, 2, |x, y| image::Rgba([if x == 0 { 255 } else { 0 }, if y == 0 { 255 } else { 0 }, 0, 255]));
+        image::DynamicImage::ImageRgba8(image).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let name = session.import_resource_bytes("stone.png", png).unwrap();
+        execute(&mut session, "viewport.view", &json!({"mode": "image", "image": name})).unwrap();
 
-        // The 2x2 image is stretched over the UV square: each quadrant keeps its texel's color
-        let rgba = s.image_view_rgba(8).unwrap();
+        assert_eq!((session.view, session.view_image.as_deref()), (ViewMode::Image, Some(name.as_str())));
+
+        // The 2x2 image is stretched over the UV square: each quadrant keeps its texel'session color
+        let rgba = session.image_view_rgba((8, 8)).unwrap();
         assert_eq!(rgba.len(), 8 * 8 * 4);
-        let at = |x: usize, y: usize| rgba[(y * 8 + x) * 4..(y * 8 + x) * 4 + 3].to_vec();
-        assert_eq!(at(0, 0), [255, 255, 0], "top left: red and green");
-        assert_eq!(at(7, 0), [0, 255, 0], "top right: green");
-        assert_eq!(at(0, 7), [255, 0, 0], "bottom left: red");
-        assert_eq!(at(7, 7), [0, 0, 0], "bottom right: black");
-        assert!(s.image_view_rgba(u32::MAX).is_none(), "reject an oversized raster before allocating it");
+        let color_at = |x: usize, y: usize| rgba[(y * 8 + x) * 4..(y * 8 + x) * 4 + 3].to_vec();
+        assert_eq!(color_at(0, 0), [255, 255, 0], "top left: red and green");
+        assert_eq!(color_at(7, 0), [0, 255, 0], "top right: green");
+        assert_eq!(color_at(0, 7), [255, 0, 0], "bottom left: red");
+        assert_eq!(color_at(7, 7), [0, 0, 0], "bottom right: black");
+
+        let set = &mut session.doc.project.texture_sets[0];
+        set.set_size(texturecraft_core::MAX_RESOLUTION, 64);
+        set.uv_tiles = vec![1001, 1002];
+        let extent = set.size();
+
+        let atlas = session.image_view_rgba(extent).expect("a legal two-block atlas still has an image view");
+
+        assert_eq!(atlas.len(), extent.0 as usize * extent.1 as usize * 4);
+        assert_eq!(&atlas[..4], &rgba[..4]);
+        assert_eq!(&atlas[atlas.len() - 4..], &rgba[rgba.len() - 4..]);
+        assert!(session.image_view_rgba((u32::MAX, 1)).is_none(), "reject an oversized raster before allocating it");
     }
 
     #[test]
