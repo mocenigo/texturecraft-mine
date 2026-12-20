@@ -133,7 +133,15 @@ impl StackDialog for NewProjectDialog {
         dialog_id("newProject")
     }
 
-    fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<NewProject>> {
+    fn show(&mut self, ui: &mut Ui, _stack: &DialogStack) -> Option<DialogResult<NewProject>> {
+        #[cfg(target_os = "macos")]
+        let sheet = !ui.ctx().embed_viewports();
+        #[cfg(target_os = "macos")]
+        if sheet && (!_stack.is_top(self.id()) || self.held_state() == Some(HeldOk::Waiting)) {
+            // Let the save prompt take the project window while Create waits for its answer.
+            craft::window::mac::end_sheet(tr("New Project"));
+            return None;
+        }
         let NewProjectDialog { value, held, templates, template_format, path_request, .. } = self;
         let templates: &[TemplateChoice] = templates;
         let template_format: &(String, NormalFormat) = template_format;
@@ -142,24 +150,35 @@ impl StackDialog for NewProjectDialog {
         let resolution_entries: Vec<Entry<u32>> = RESOLUTIONS.iter().map(|&size| Entry::new(size, format!("{size} x {size}"))).collect();
         let normal_entries: Vec<Entry<NormalFormat>> = NORMAL_FORMATS.iter().map(|&(format, _, label)| Entry::new(format, label)).collect();
 
-        let shown = FormDialog::new(tr("New Project"), Bind::bound(value))
+        let form = FormDialog::new(tr("New Project"), Bind::bound(value))
             .held(held)
             .ok_label(tr("Create"))
             .ok_enabled(can_create)
-            .ok_reason(tr("Select a 3D mesh first"))
-            .show(ui, |ui, form, project| {
-                let pick_mesh = basic_settings(ui, project, templates, &template_entries, &resolution_entries);
-                let normal_format = NewProjectDialog::template_normal_format(templates, template_format, &project.template);
-                let add_maps = advanced_settings(ui, project, normal_format, &normal_entries);
-                if pick_mesh {
-                    form.requests().request_path(PathRequest::new(MESH_KEY, PathKind::open_file(&MESH_EXTENSIONS)));
-                }
-                if add_maps {
-                    form.requests().request_path(PathRequest::new(BAKED_MAPS_KEY, PathKind::open_file(crate::web_files::IMAGE_EXTS)));
-                }
-                project.file.is_some()
-            });
+            .ok_reason(tr("Select a 3D mesh first"));
+        #[cfg(target_os = "macos")]
+        let form = if sheet { form.shaped(|dialog| dialog.viewport()) } else { form };
+        let shown = form.show(ui, |ui, form, project| {
+            let pick_mesh = basic_settings(ui, project, templates, &template_entries, &resolution_entries);
+            let normal_format = NewProjectDialog::template_normal_format(templates, template_format, &project.template);
+            let add_maps = advanced_settings(ui, project, normal_format, &normal_entries);
+            if pick_mesh {
+                form.requests().request_path(PathRequest::new(MESH_KEY, PathKind::open_file(&MESH_EXTENSIONS)));
+            }
+            if add_maps {
+                form.requests().request_path(PathRequest::new(BAKED_MAPS_KEY, PathKind::open_file(crate::web_files::IMAGE_EXTS)));
+            }
+            project.file.is_some()
+        });
 
+        #[cfg(target_os = "macos")]
+        if sheet {
+            let title = tr("New Project");
+            if shown.closed.is_some() || shown.accepted.is_some() {
+                craft::window::mac::end_sheet(title);
+            } else if let Some(parent) = ui.ctx().input_for(egui::ViewportId::ROOT, |input| input.viewport().title.clone()) {
+                craft::window::mac::begin_sheet(&parent, title);
+            }
+        }
         let mut requests = shown.requests;
         if let Some(request) = requests.take_path() {
             *path_request = Some(request);
@@ -186,6 +205,8 @@ impl StackDialog for NewProjectDialog {
     }
 
     fn cancelled(&mut self, _: &egui::Context) {
+        #[cfg(target_os = "macos")]
+        craft::window::mac::end_sheet(tr("New Project"));
         self.path_request = None;
     }
 
@@ -661,4 +682,52 @@ fn ask_baked_map_files(app: &mut TextureCraftApp, opening_id: u64) {
             add_baked_map_files(&mut dialog.value, files.into_iter().map(|path| path.display().to_string()).collect());
         }
     });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    use crate::TextureCraftApp;
+
+    /// With OS windows, New Project is drawn in its own window (the sheet), not in the project window, and keys pressed
+    /// there answer it: Escape cancels.
+    #[test]
+    fn on_macos_new_project_is_its_own_window_that_escape_cancels() {
+        let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1600.0, 960.0))
+            .with_context_setup(|ctx| {
+                crate::framework::install_headless(ctx);
+                ctx.set_embed_viewports(false);
+            })
+            .build_eframe(|cc| TextureCraftApp::new(cc, texturecraft_engine::sample_session(128, 32).unwrap()));
+        h.state_mut().ui.prefs.language = "en".into();
+
+        // Runs the window's pass inside the root's, as eframe does, with the keys sent to it
+        let opened = Rc::new(std::cell::Cell::new(false));
+        let shown = Rc::clone(&opened);
+        let keys = Rc::new(RefCell::new(Vec::new()));
+        let sent = Rc::clone(&keys);
+        egui::Context::set_immediate_viewport_renderer(move |context, viewport| {
+            shown.set(true);
+            let mut input = egui::RawInput { viewport_id: viewport.ids.this, events: sent.take(), ..Default::default() };
+            input.viewports.insert(viewport.ids.this, egui::ViewportInfo { parent: Some(viewport.ids.parent), ..Default::default() });
+            let mut output = context.run_ui(input, viewport.viewport_ui_cb);
+            output.textures_delta.clear();
+        });
+
+        let ctx = h.ctx.clone();
+        crate::menus::invoke(h.state_mut(), &ctx, "ui.newProject");
+        h.run_steps(3);
+        assert!(opened.get(), "New Project has an OS window of its own");
+        assert!(h.query_by_label("Create").is_none(), "the form is not drawn in the project window");
+
+        let escape = egui::Key::Escape;
+        keys.borrow_mut().push(egui::Event::Key { key: escape, physical_key: Some(escape), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+        h.run_steps(2);
+        assert!(!h.state().framework_dialogs.is_open::<super::NewProjectDialog>(), "Escape in the sheet cancels it");
+    }
 }
