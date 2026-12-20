@@ -28,6 +28,8 @@ fn source_json(source: &Source) -> Value {
         }
         Source::Image { name, normal_format: NormalFormat::OpenGl } => json!({ "image": name }),
         Source::Image { name, normal_format: NormalFormat::DirectX } => json!({ "image": name, "normalFormat": "directX" }),
+        Source::ImageTiles { tiles, normal_format: NormalFormat::OpenGl } => json!({ "imageTiles": tiles }),
+        Source::ImageTiles { tiles, normal_format: NormalFormat::DirectX } => json!({ "imageTiles": tiles, "normalFormat": "directX" }),
         Source::Anchor { anchor, channel, ramp } => with_ramp(json!({ "anchor": anchor.0, "channel": channel.id() }), ramp),
     }
 }
@@ -89,6 +91,11 @@ fn effect_json(session: &Session, effect: &Effect, content: bool) -> Value {
             out["levels"] = json!([levels.in_low, levels.in_high, levels.gamma, levels.out_low, levels.out_high]);
             out["affects"] = levels.affects.map_or(json!("all"), |channel| json!(channel.id()));
             out["clamp"] = json!(levels.clamp);
+            if content {
+                out["rgb"] = Value::Object(
+                    texturecraft_core::Levels::RGB_COMPONENTS.into_iter().zip(levels.rgb).map(|(name, curve)| (name.to_owned(), json!(curve))).collect(),
+                );
+            }
         }
         EffectKind::ColorSelection(selection) => {
             out["colors"] = json!(selection.colors);
@@ -296,11 +303,17 @@ pub fn texture_set(session: &Session, index: usize) -> Value {
 
 /// The whole session
 pub fn session(session: &Session) -> Value {
+    let memory = session.memory();
     let texture_set = session.ts();
     json!({
         "projectOpen": session.project_open,
         "project": session.doc.project.name,
-        "mesh": { "source": session.doc.project.mesh, "triangles": session.mesh.triangle_count(), "vertices": session.mesh.vertex_count(), "materials": session.mesh.materials },
+        "mesh": {
+            "source": session.doc.project.mesh, "triangles": session.mesh.triangle_count(), "vertices": session.mesh.vertex_count(),
+            "materials": session.mesh.materials, "uvSets": session.source.uv_set_count(),
+            "uvSetLimitReached": session.uv_set_limit_warning().is_some(),
+            "omittedUvSets": session.omitted_uv_sets,
+        },
         "path": session.path,
         "modified": session.modified,
         "textureSets": texture_sets(session),
@@ -318,7 +331,8 @@ pub fn session(session: &Session) -> Value {
         "display": session.doc.project.display,
         "swatches": session.doc.project.swatches,
         "history": { "undo": session.undo_label(), "redo": session.redo_label(), "depth": session.history_labels().len() },
-        "memoryBytes": session.memory().total(),
+        "memoryBytes": memory.total(),
+        "geometryBytes": memory.geometry,
         "pendingTiles": session.pending_tiles(),
     })
 }
