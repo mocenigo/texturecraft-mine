@@ -182,6 +182,10 @@ impl StackDialog for NewProjectDialog {
             project.file.is_some()
         });
 
+        let mut requests = shown.requests;
+        if let Some(request) = requests.take_path() {
+            *path_request = Some(request);
+        }
         #[cfg(target_os = "macos")]
         if sheet {
             if shown.closed.is_some() || shown.accepted.is_some() {
@@ -191,10 +195,6 @@ impl StackDialog for NewProjectDialog {
             {
                 self.sheet = craft::window::mac::begin_sheet(&parent, tr("New Project"));
             }
-        }
-        let mut requests = shown.requests;
-        if let Some(request) = requests.take_path() {
-            *path_request = Some(request);
         }
         match (shown.accepted, shown.closed) {
             (Some(project), _) => Some(DialogResult::Ok(project)),
