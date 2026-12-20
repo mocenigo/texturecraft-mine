@@ -712,9 +712,12 @@ mod mac_tests {
         let keys = Rc::new(RefCell::new(Vec::new()));
         let sent = Rc::clone(&keys);
         egui::Context::set_immediate_viewport_renderer(move |context, viewport| {
-            shown.set(true);
-            let mut input = egui::RawInput { viewport_id: viewport.ids.this, events: sent.take(), ..Default::default() };
-            input.viewports.insert(viewport.ids.this, egui::ViewportInfo { parent: Some(viewport.ids.parent), ..Default::default() });
+            let target = viewport.builder.title.as_deref() == Some("New Project");
+            if target {
+                shown.set(true);
+            }
+            let mut input = egui::RawInput { viewport_id: viewport.ids.this, events: if target { sent.take() } else { Vec::new() }, ..Default::default() };
+            input.viewports.insert(viewport.ids.this, egui::ViewportInfo { parent: Some(viewport.ids.parent), focused: Some(target), ..Default::default() });
             let mut output = context.run_ui(input, viewport.viewport_ui_cb);
             output.textures_delta.clear();
         });
