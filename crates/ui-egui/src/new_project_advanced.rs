@@ -68,9 +68,18 @@ pub(crate) struct NewProjectDialog {
     /// project is created with while none is chosen.
     template_format: (String, NormalFormat),
     path_request: Option<PathRequest>,
+    #[cfg(target_os = "macos")]
+    sheet: Option<craft::window::mac::Sheet>,
 }
 
 impl NewProjectDialog {
+    #[cfg(target_os = "macos")]
+    fn end_sheet(&mut self) {
+        if let Some(sheet) = self.sheet.take() {
+            craft::window::mac::end_sheet(sheet);
+        }
+    }
+
     /// This opening's id, which a file pick answered later checks before it writes into the dialog.
     pub(crate) fn opening_id(&self) -> u64 {
         self.opening_id
@@ -139,7 +148,7 @@ impl StackDialog for NewProjectDialog {
         #[cfg(target_os = "macos")]
         if sheet && (!_stack.is_top(self.id()) || self.held_state() == Some(HeldOk::Waiting)) {
             // Let the save prompt take the project window while Create waits for its answer.
-            craft::window::mac::end_sheet(tr("New Project"));
+            self.end_sheet();
             return None;
         }
         let NewProjectDialog { value, held, templates, template_format, path_request, .. } = self;
@@ -175,11 +184,12 @@ impl StackDialog for NewProjectDialog {
 
         #[cfg(target_os = "macos")]
         if sheet {
-            let title = tr("New Project");
             if shown.closed.is_some() || shown.accepted.is_some() {
-                craft::window::mac::end_sheet(title);
-            } else if let Some(parent) = ui.ctx().input_for(egui::ViewportId::ROOT, |input| input.viewport().title.clone()) {
-                craft::window::mac::begin_sheet(&parent, title);
+                self.end_sheet();
+            } else if self.sheet.is_none()
+                && let Some(parent) = ui.ctx().input_for(egui::ViewportId::ROOT, |input| input.viewport().title.clone())
+            {
+                self.sheet = craft::window::mac::begin_sheet(&parent, tr("New Project"));
             }
         }
         let mut requests = shown.requests;
@@ -209,7 +219,7 @@ impl StackDialog for NewProjectDialog {
 
     fn cancelled(&mut self, _: &egui::Context) {
         #[cfg(target_os = "macos")]
-        craft::window::mac::end_sheet(tr("New Project"));
+        self.end_sheet();
         self.path_request = None;
     }
 
@@ -434,6 +444,8 @@ fn open_with(app: &mut TextureCraftApp, value: NewProject) {
         templates: template_choices(app),
         template_format,
         path_request: None,
+        #[cfg(target_os = "macos")]
+        sheet: None,
     };
     app.framework_dialogs.open(dialog);
 }
