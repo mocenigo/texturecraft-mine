@@ -156,7 +156,10 @@ impl StackDialog for NewProjectDialog {
             .ok_enabled(can_create)
             .ok_reason(tr("Select a 3D mesh first"));
         #[cfg(target_os = "macos")]
-        let form = if sheet { form.shaped(|dialog| dialog.viewport()) } else { form };
+        let mut open = true;
+        // A viewport needs an open binding for the dialog runtime to handle Escape.
+        #[cfg(target_os = "macos")]
+        let form = if sheet { form.opened(Bind::bound(&mut open)).shaped(|dialog| dialog.viewport()) } else { form };
         let shown = form.show(ui, |ui, form, project| {
             let pick_mesh = basic_settings(ui, project, templates, &template_entries, &resolution_entries);
             let normal_format = NewProjectDialog::template_normal_format(templates, template_format, &project.template);
