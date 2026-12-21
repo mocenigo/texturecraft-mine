@@ -68,9 +68,18 @@ pub(crate) struct NewProjectDialog {
     /// project is created with while none is chosen.
     template_format: (String, NormalFormat),
     path_request: Option<PathRequest>,
+    #[cfg(target_os = "macos")]
+    sheet: Option<craft::window::mac::Sheet>,
 }
 
 impl NewProjectDialog {
+    #[cfg(target_os = "macos")]
+    fn end_sheet(&mut self) {
+        if let Some(sheet) = self.sheet.take() {
+            craft::window::mac::end_sheet(sheet);
+        }
+    }
+
     /// This opening's id, which a file pick answered later checks before it writes into the dialog.
     pub(crate) fn opening_id(&self) -> u64 {
         self.opening_id
@@ -139,7 +148,7 @@ impl StackDialog for NewProjectDialog {
         #[cfg(target_os = "macos")]
         if sheet && (!_stack.is_top(self.id()) || self.held_state() == Some(HeldOk::Waiting)) {
             // Let the save prompt take the project window while Create waits for its answer.
-            craft::window::mac::end_sheet(tr("New Project"));
+            self.end_sheet();
             return None;
         }
         let NewProjectDialog { value, held, templates, template_format, path_request, .. } = self;
@@ -167,21 +176,27 @@ impl StackDialog for NewProjectDialog {
             if add_maps {
                 form.requests().request_path(PathRequest::new(BAKED_MAPS_KEY, PathKind::open_file(crate::web_files::IMAGE_EXTS)));
             }
+            // The stack reads the parent window's input. Let the sheet answer its own Escape.
+            #[cfg(target_os = "macos")]
+            if sheet && (crate::framework::take_window_cancel(ui.ctx()) || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))) {
+                form.request_close();
+            }
             project.file.is_some()
         });
 
-        #[cfg(target_os = "macos")]
-        if sheet {
-            let title = tr("New Project");
-            if shown.closed.is_some() || shown.accepted.is_some() {
-                craft::window::mac::end_sheet(title);
-            } else if let Some(parent) = ui.ctx().input_for(egui::ViewportId::ROOT, |input| input.viewport().title.clone()) {
-                craft::window::mac::begin_sheet(&parent, title);
-            }
-        }
         let mut requests = shown.requests;
         if let Some(request) = requests.take_path() {
             *path_request = Some(request);
+        }
+        #[cfg(target_os = "macos")]
+        if sheet {
+            if shown.closed.is_some() || shown.accepted.is_some() {
+                self.end_sheet();
+            } else if self.sheet.is_none()
+                && let Some(parent) = ui.ctx().input_for(egui::ViewportId::ROOT, |input| input.viewport().title.clone())
+            {
+                self.sheet = craft::window::mac::begin_sheet(&parent, tr("New Project"));
+            }
         }
         match (shown.accepted, shown.closed) {
             (Some(project), _) => Some(DialogResult::Ok(project)),
@@ -206,7 +221,7 @@ impl StackDialog for NewProjectDialog {
 
     fn cancelled(&mut self, _: &egui::Context) {
         #[cfg(target_os = "macos")]
-        craft::window::mac::end_sheet(tr("New Project"));
+        self.end_sheet();
         self.path_request = None;
     }
 
@@ -431,6 +446,8 @@ fn open_with(app: &mut TextureCraftApp, value: NewProject) {
         templates: template_choices(app),
         template_format,
         path_request: None,
+        #[cfg(target_os = "macos")]
+        sheet: None,
     };
     app.framework_dialogs.open(dialog);
 }
@@ -712,9 +729,12 @@ mod mac_tests {
         let keys = Rc::new(RefCell::new(Vec::new()));
         let sent = Rc::clone(&keys);
         egui::Context::set_immediate_viewport_renderer(move |context, viewport| {
-            shown.set(true);
-            let mut input = egui::RawInput { viewport_id: viewport.ids.this, events: sent.take(), ..Default::default() };
-            input.viewports.insert(viewport.ids.this, egui::ViewportInfo { parent: Some(viewport.ids.parent), ..Default::default() });
+            let target = viewport.builder.title.as_deref() == Some("New Project");
+            if target {
+                shown.set(true);
+            }
+            let mut input = egui::RawInput { viewport_id: viewport.ids.this, events: if target { sent.take() } else { Vec::new() }, ..Default::default() };
+            input.viewports.insert(viewport.ids.this, egui::ViewportInfo { parent: Some(viewport.ids.parent), focused: Some(target), ..Default::default() });
             let mut output = context.run_ui(input, viewport.viewport_ui_cb);
             output.textures_delta.clear();
         });
