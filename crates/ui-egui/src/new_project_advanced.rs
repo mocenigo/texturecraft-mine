@@ -178,7 +178,7 @@ impl StackDialog for NewProjectDialog {
             }
             // The stack reads the parent window's input. Let the sheet answer its own Escape.
             #[cfg(target_os = "macos")]
-            if sheet && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            if sheet && (crate::framework::take_window_cancel(ui.ctx()) || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))) {
                 form.request_close();
             }
             project.file.is_some()
