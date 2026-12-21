@@ -76,7 +76,7 @@ impl NewProjectDialog {
     #[cfg(target_os = "macos")]
     fn end_sheet(&mut self) {
         if let Some(sheet) = self.sheet.take() {
-            craft::window::mac::end_sheet(sheet);
+            craft::window::mac::end_sheet(&sheet);
         }
     }
 
