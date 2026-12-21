@@ -970,14 +970,14 @@ mod mac_tests {
         h.state_mut().ui.prefs.language = "en".into();
 
         // Runs the window's pass inside the root's, as eframe does; `close` presses its close button, `esc` Escape
-        let opened = Rc::new(Cell::new(false));
+        let opened = Rc::new(Cell::new(None));
         let shown = Rc::clone(&opened);
         let close = Rc::new(Cell::new(false));
         let pressed = Rc::clone(&close);
         let esc = Rc::new(Cell::new(false));
         let esc_pressed = Rc::clone(&esc);
         egui::Context::set_immediate_viewport_renderer(move |context, viewport| {
-            shown.set(true);
+            shown.set(Some(viewport.ids.this));
             let events = if pressed.take() { vec![egui::ViewportEvent::Close] } else { Vec::new() };
             let mut input = egui::RawInput { viewport_id: viewport.ids.this, ..Default::default() };
             if esc_pressed.take() {
@@ -992,7 +992,7 @@ mod mac_tests {
         let ctx = h.ctx.clone();
         crate::menus::invoke(h.state_mut(), &ctx, "ui.settings");
         h.run_steps(3);
-        assert!(opened.get(), "Settings has an OS window of its own");
+        assert!(opened.get().is_some(), "Settings has an OS window of its own");
         assert!(h.query_by_label("Cancel").is_none(), "the settings are not drawn in the main window");
 
         h.state_mut().ui.windows.settings_draft.as_mut().unwrap().prefs.autosave_minutes += 1;
@@ -1002,9 +1002,14 @@ mod mac_tests {
         assert!(!h.state().ui.windows.settings, "the close button closes Settings");
         assert_eq!(h.state().ui.prefs.autosave_minutes, before, "and drops the changes, as Cancel does");
 
+        opened.set(None);
         crate::menus::invoke(h.state_mut(), &ctx, "ui.settings");
         h.run_steps(3);
         h.state_mut().ui.windows.settings_draft.as_mut().unwrap().prefs.autosave_minutes += 1;
+        // eframe reports the open child to the root, so its focus survives between passes.
+        let child = opened.get().expect("Settings reopens in its own window");
+        h.input_mut().viewports.insert(child, egui::ViewportInfo { parent: Some(egui::ViewportId::ROOT), focused: Some(true), ..Default::default() });
+        h.run_steps(2);
         esc.set(true);
         h.run_steps(3);
         assert!(!h.state().ui.windows.settings, "Esc closes Settings");
