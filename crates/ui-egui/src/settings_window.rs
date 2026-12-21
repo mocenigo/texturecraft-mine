@@ -984,7 +984,9 @@ mod mac_tests {
                 let key = egui::Key::Escape;
                 input.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
             }
-            input.viewports.insert(viewport.ids.this, egui::ViewportInfo { parent: Some(viewport.ids.parent), events, ..Default::default() });
+            input
+                .viewports
+                .insert(viewport.ids.this, egui::ViewportInfo { parent: Some(viewport.ids.parent), focused: Some(true), events, ..Default::default() });
             let mut output = context.run_ui(input, viewport.viewport_ui_cb);
             output.textures_delta.clear();
         });
