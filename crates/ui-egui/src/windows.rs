@@ -836,10 +836,9 @@ mod tests {
         app.session.modified = true;
         app.ui.windows.unsaved = Some(Unsaved::Quit);
 
-        h.step();
-        assert!(h.query_by_label("Unsaved changes").is_none(), "the sheet asks, not the app's own dialog");
-        let closed = (0..3).any(|_| {
+        let closed = (0..4).any(|_| {
             h.step();
+            assert!(h.query_by_label("Unsaved changes").is_none(), "the sheet asks, not the app's own dialog");
             h.output().viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.commands.contains(&egui::ViewportCommand::Close))
         });
         assert!(closed, "Don't Save in the sheet lets the close go on");
