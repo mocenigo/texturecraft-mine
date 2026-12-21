@@ -217,8 +217,17 @@ fn sheet_answer(app: &mut TextureCraftApp, ui: &egui::Ui, pending: &crate::state
         let words = env.words::<DialogWords>();
         let template = if *pending == crate::state::Unsaved::Quit { &words.unsaved_quitting } else { &words.unsaved_closing };
         let title = template.fill(&[("name", app.session.doc.project.name.as_str())]).to_string();
-        let asked = SheetAsk { project_id, pending: pending.clone(), save: words.unsaved_save.to_string(), dont_save: words.unsaved_dont_save.to_string() };
-        let buttons = MessageButtons::YesNoCancelCustom(asked.save.clone(), asked.dont_save.clone(), env.words::<CommonWords>().cancel.to_string());
+        let asked = SheetAsk {
+            project_id,
+            pending: pending.clone(),
+            save: env.view().resolve(&words.unsaved_save).as_str().to_owned(),
+            dont_save: env.view().resolve(&words.unsaved_dont_save).as_str().to_owned(),
+        };
+        let buttons = MessageButtons::YesNoCancelCustom(
+            asked.save.clone(),
+            asked.dont_save.clone(),
+            env.view().resolve(&env.words::<CommonWords>().cancel).as_str().to_owned(),
+        );
         sheet.ask_message(Message { level: MessageLevel::Warning, title, description: String::new(), buttons }, asked);
     }
     None
