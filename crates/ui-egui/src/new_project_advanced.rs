@@ -165,7 +165,8 @@ impl StackDialog for NewProjectDialog {
             .ok_enabled(can_create)
             .ok_reason(tr("Select a 3D mesh first"));
         #[cfg(target_os = "macos")]
-        let form = if sheet { form.shaped(|dialog| dialog.viewport()) } else { form };
+        // The host owns the opening. A viewport would otherwise remember the previous close.
+        let form = if sheet { form.opened(Bind::given(true)).shaped(|dialog| dialog.viewport()) } else { form };
         let shown = form.show(ui, |ui, form, project| {
             let pick_mesh = basic_settings(ui, project, templates, &template_entries, &resolution_entries);
             let normal_format = NewProjectDialog::template_normal_format(templates, template_format, &project.template);
@@ -749,5 +750,10 @@ mod mac_tests {
         keys.borrow_mut().push(egui::Event::Key { key: escape, physical_key: Some(escape), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
         h.run_steps(2);
         assert!(!h.state().framework_dialogs.is_open::<super::NewProjectDialog>(), "Escape in the sheet cancels it");
+
+        opened.set(false);
+        crate::menus::invoke(h.state_mut(), &ctx, "ui.newProject");
+        h.run_steps(3);
+        assert!(opened.get(), "New Project opens a window again after Escape");
     }
 }
