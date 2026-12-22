@@ -177,7 +177,7 @@ pub(crate) struct SheetAsk {
 }
 
 #[cfg(target_os = "macos")]
-fn sheet_answer(app: &mut TextureCraftApp, ui: &egui::Ui, pending: &crate::state::Unsaved) -> Option<CloseAnswer> {
+fn sheet_answer(app: &mut TextureCraftApp, ui: &egui::Ui, pending: &crate::state::Unsaved, controlled: bool) -> Option<CloseAnswer> {
     use craft::dialogs::{Answer, Message, MessageButtons, MessageLevel, MessageResult};
 
     let project_id = app.session.project_id;
@@ -210,7 +210,8 @@ fn sheet_answer(app: &mut TextureCraftApp, ui: &egui::Ui, pending: &crate::state
     if saved && !app.session.modified {
         return Some(CloseAnswer::Save);
     }
-    if !busy && !sheet.is_open() && sheet.queued() == 0 {
+    // A control or agent client can inspect the hosted question. Finish any sheet already in flight.
+    if !controlled && !busy && !sheet.is_open() && sheet.queued() == 0 {
         let name = &app.session.doc.project.name;
         let title = if *pending == crate::state::Unsaved::Quit {
             trf("Save the changes to {name} before closing?", &[("name", name)])
@@ -254,16 +255,16 @@ pub(crate) fn unsaved(app: &mut TextureCraftApp, ui: &egui::Ui) {
     };
 
     #[cfg(target_os = "macos")]
-    // Control clients inspect and cancel questions through the hosted dialog stack.
-    if app.control.is_some() {
-        app.save_sheet = None;
-    }
-    #[cfg(target_os = "macos")]
-    let answer = answer.or_else(|| sheet_answer(app, ui, &pending));
-    #[cfg(target_os = "macos")]
-    if answer.is_none() && app.save_sheet.is_some() {
-        return;
-    }
+    let answer = if answer.is_some() || app.framework_dialogs.is_open::<HostedUnsavedChangesDialog>() {
+        answer
+    } else {
+        let controlled = app.control.is_some() || app.agents.as_ref().is_some_and(|agents| agents.status().port.is_some());
+        let reply = sheet_answer(app, ui, &pending, controlled);
+        if reply.is_none() && app.save_sheet.as_ref().is_some_and(|sheet| !controlled || sheet.is_open() || sheet.queued() > 0) {
+            return;
+        }
+        reply
+    };
     match answer {
         Some(CloseAnswer::Cancel) => {
             cancel_prompt(app, &pending);
@@ -854,8 +855,49 @@ mod tests {
         app.ui.windows.unsaved = Some(Unsaved::Quit);
         h.run_steps(3);
         assert!(h.state().framework_dialogs.is_open::<HostedUnsavedChangesDialog>());
+        h.state_mut().control = None;
+        h.run_steps(2);
         let ctx = h.ctx.clone();
         assert!(h.state_mut().framework_dialogs.cancel::<HostedUnsavedChangesDialog>(&ctx));
+        h.run_steps(2);
+        assert!(h.state().ui.windows.unsaved.is_none());
+        assert!(h.state().session.modified);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_agent_alone_can_inspect_and_cancel_the_unsaved_question() {
+        use craft::automation::agents::{AgentSettings, AgentSwitch};
+        use craft::dialogs::{Dialogs, Wake};
+        use serde_json::json;
+        let _language = crate::i18n::TEST_LANGUAGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = harness();
+        let app = h.state_mut();
+        let agents = crate::agents::Agents::new(
+            Some(dir.path().to_owned()),
+            "TextureCraft test".into(),
+            AgentSwitch::fixed(true, true),
+            AgentSettings::default(),
+            false,
+            Box::new(|_, _| Ok(())),
+        );
+        app.agents = Some(agents.with_default_folder(Some(dir.path().join("Agents"))));
+        let mut sheet = Dialogs::new(Wake::new(|| {}));
+        sheet.set_override(Some(Box::new(|_| craft::dialogs::Answer::Message(craft::dialogs::MessageResult::Cancel))));
+        app.save_sheet = Some(sheet);
+        app.session.modified = true;
+        app.ui.windows.unsaved = Some(Unsaved::Quit);
+        h.run_steps(3);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        assert!(app.control.is_none());
+        let (_, scope) = app.agents.as_mut().unwrap().channel().unwrap();
+        let inspected = crate::control::handle_agent(app, &ctx, "ui.inspect", &json!({}), &scope);
+        assert!(inspected["result"]["dialogs"][0]["id"].is_string());
+        assert!(app.save_sheet.is_some());
+        let answer = crate::control::handle_agent(app, &ctx, "ui.dialog.cancel", &json!({"dialog": "top"}), &scope);
+        assert_eq!(answer["ok"], true, "{answer}");
         h.run_steps(2);
         assert!(h.state().ui.windows.unsaved.is_none());
         assert!(h.state().session.modified);
